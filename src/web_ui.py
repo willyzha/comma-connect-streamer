@@ -5,10 +5,11 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import logging
 import os
+import re
 import signal
 import sys
 import time
-from urllib.parse import urlparse
+from urllib.parse import parse_qs, quote_plus, urlencode, urlparse
 
 import requests
 
@@ -35,6 +36,32 @@ _ALLOWED_ASSETS = {
     '/assets/icon.svg': 'icon.svg',
 }
 MAX_REQUEST_BYTES = 65536
+DEFAULT_KONIK_GITHUB_CLIENT_ID = 'Ov23liy0AI1YCd15pypf'
+_VALID_OAUTH_HOST_RE = re.compile(r'^[A-Za-z0-9.\-:\[\]]+$')
+
+
+def _validate_oauth_host(host: str | None) -> str | None:
+    if not host:
+        return None
+    cleaned = str(host).strip()
+    if not cleaned or any(ch in cleaned for ch in ('/', '\\', ',', '?', '#', '@', ' ', '\t', '\r', '\n', '\x00')):
+        return None
+    if not _VALID_OAUTH_HOST_RE.match(cleaned):
+        return None
+    return cleaned
+
+
+def build_konik_oauth_url(api_url: str, host: str, client_id: str | None = None) -> str:
+    cid = (client_id or DEFAULT_KONIK_GITHUB_CLIENT_ID).strip()
+    params = urlencode(
+        {
+            'client_id': cid,
+            'redirect_uri': f"{api_url.rstrip('/')}/v2/auth/h/redirect/",
+            'scope': 'read:user user:email',
+            'state': f'service,{host}',
+        }
+    )
+    return f"https://github.com/login/oauth/authorize?{params}"
 
 
 def _is_pid_running(pid_file: str) -> tuple[bool, int | None]:
@@ -270,6 +297,13 @@ class ConfigWebHandler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
+    def _send_redirect(self, location: str):
+        self.send_response(302)
+        self.send_header('Location', location)
+        self.send_header('Content-Length', '0')
+        self._send_common_headers()
+        self.end_headers()
+
     def _check_auth(self) -> bool:
         cfg_path = self.server.config_path
         pw, _ = get_config_with_source('WEB_UI_PASSWORD', '', config_path=cfg_path)
@@ -353,6 +387,18 @@ class ConfigWebHandler(BaseHTTPRequestHandler):
         if path == '/api/config':
             payload = build_config_payload(config_path=self.server.config_path)
             self._send_json(200, payload)
+            return
+
+        if path == '/api/konik-oauth-url':
+            self._handle_konik_oauth_url()
+            return
+
+        if path in ('/auth', '/auth/'):
+            self._handle_konik_oauth_callback()
+            return
+
+        if path == '/api/devices':
+            self._handle_get_devices()
             return
 
         self._send_json(404, {'ok': False, 'error': 'Not found.'})
@@ -551,6 +597,158 @@ class ConfigWebHandler(BaseHTTPRequestHandler):
             502,
             {'ok': False, 'error': 'Failed to refresh JWT via Konik /v2/user/token.'},
         )
+
+    def _handle_konik_oauth_url(self):
+        resolved_cfg = self.server.config_path or get_active_config_path()
+        query = parse_qs(urlparse(self.path).query)
+        raw_host = (query.get('host') or [self.headers.get('Host', '')])[0]
+        valid_host = _validate_oauth_host(raw_host)
+        if not valid_host:
+            self._send_json(400, {'ok': False, 'error': 'Invalid host for OAuth callback.'})
+            return
+
+        api_url_raw, _ = get_config_with_source(
+            'COMMA_API_URL', DEFAULT_API_URL, config_path=resolved_cfg
+        )
+        api_url = str(api_url_raw or DEFAULT_API_URL).strip().rstrip('/')
+        if is_official_comma_api(api_url):
+            self._send_json(
+                400,
+                {
+                    'ok': False,
+                    'error': 'Konik GitHub OAuth login requires a Konik API URL (not official Comma Connect).',
+                },
+            )
+            return
+
+        client_id, _ = get_config_with_source(
+            'KONIK_GITHUB_CLIENT_ID', DEFAULT_KONIK_GITHUB_CLIENT_ID, config_path=resolved_cfg
+        )
+        url = build_konik_oauth_url(api_url, valid_host, client_id=str(client_id or DEFAULT_KONIK_GITHUB_CLIENT_ID))
+        self._send_json(200, {'ok': True, 'url': url, 'api_url': api_url})
+
+    def _handle_konik_oauth_callback(self):
+        resolved_cfg = self.server.config_path or get_active_config_path()
+        query = parse_qs(urlparse(self.path).query)
+        code = (query.get('code') or [''])[0].strip()
+        provider = (query.get('provider') or ['h'])[0].strip() or 'h'
+
+        if not code:
+            self._send_redirect('/?oauth_error=' + quote_plus('Missing authorization code.'))
+            return
+
+        api_url_raw, _ = get_config_with_source(
+            'COMMA_API_URL', DEFAULT_API_URL, config_path=resolved_cfg
+        )
+        api_url = str(api_url_raw or DEFAULT_API_URL).strip().rstrip('/')
+        if is_official_comma_api(api_url):
+            api_url = DEFAULT_API_URL
+
+        try:
+            resp = requests.post(
+                f"{api_url}/v2/auth/",
+                data={'code': code, 'provider': provider},
+                timeout=15,
+            )
+            if resp.status_code != 200:
+                self._send_redirect(
+                    '/?oauth_error=' + quote_plus(f'Konik auth exchange returned HTTP {resp.status_code}.')
+                )
+                return
+            payload = resp.json() if resp.content else {}
+            raw_token = payload.get('access_token') if isinstance(payload, dict) else None
+        except Exception:
+            self._send_redirect('/?oauth_error=' + quote_plus('Failed to contact Konik auth endpoint.'))
+            return
+
+        validator = CommaAuth(jwt_key=raw_token, cache_path=None, api_url=api_url)
+        formatted = validator._format_token(raw_token)
+        stripped = validator._strip_prefix(formatted)
+        if not stripped or len(stripped.split('.')) != 3 or validator.is_token_expired(formatted, buffer_seconds=60):
+            self._send_redirect('/?oauth_error=' + quote_plus('Konik returned an invalid or expired JWT.'))
+            return
+
+        devices = []
+        try:
+            dev_resp = requests.get(
+                f"{api_url}/v1/me/devices",
+                headers={'Authorization': formatted},
+                timeout=10,
+            )
+            if dev_resp.status_code == 200:
+                dev_json = dev_resp.json()
+                if isinstance(dev_json, list):
+                    devices = [d for d in dev_json if isinstance(d, dict) and d.get('dongle_id')]
+        except Exception:
+            devices = []
+
+        updates: dict[str, str | None] = {
+            'COMMA_JWT_KEY': stripped,
+            'COMMA_API_URL': api_url,
+        }
+        cur_dongle, _ = get_config_with_source('COMMA_DONGLE_ID', '', config_path=resolved_cfg)
+        device_ids = [str(d['dongle_id']).strip() for d in devices if str(d.get('dongle_id', '')).strip()]
+        if len(device_ids) == 1 and (not is_valid_val(cur_dongle) or str(cur_dongle).strip() not in device_ids):
+            updates['COMMA_DONGLE_ID'] = device_ids[0]
+
+        try:
+            write_config_file(resolved_cfg, updates)
+        except Exception:
+            self._send_redirect('/?oauth_error=' + quote_plus('Failed to save updated configuration file.'))
+            return
+
+        cache_path, _ = get_config_with_source(
+            'JWT_CACHE_PATH', get_default_jwt_cache_path(), config_path=resolved_cfg
+        )
+        if cache_path and os.path.isfile(cache_path):
+            try:
+                os.remove(cache_path)
+            except OSError:
+                pass
+
+        trigger_worker_reload(pid_dir=self.server.pid_dir)
+        self._send_redirect('/?oauth_ok=1')
+
+    def _handle_get_devices(self):
+        resolved_cfg = self.server.config_path or get_active_config_path()
+        auth, api_url, _, _ = _build_auth_readonly(resolved_cfg)
+        if not auth._jwt_key:
+            self._send_json(400, {'ok': False, 'error': 'No JWT configured.'})
+            return
+
+        try:
+            resp = requests.get(
+                f"{api_url}/v1/me/devices",
+                headers={'Authorization': auth._jwt_key},
+                timeout=10,
+            )
+            if resp.status_code != 200:
+                self._send_json(
+                    502,
+                    {'ok': False, 'error': f'Devices endpoint returned HTTP {resp.status_code}.'},
+                )
+                return
+            raw_devices = resp.json()
+            devices = []
+            if isinstance(raw_devices, list):
+                for d in raw_devices:
+                    if not isinstance(d, dict):
+                        continue
+                    did = d.get('dongle_id')
+                    if not did:
+                        continue
+                    devices.append(
+                        {
+                            'dongle_id': str(did),
+                            'alias': str(d.get('alias') or ''),
+                            'online': bool(d.get('online', False)),
+                            'is_paired': bool(d.get('is_paired', False)),
+                            'device_type': str(d.get('device_type') or ''),
+                        }
+                    )
+            self._send_json(200, {'ok': True, 'devices': devices})
+        except Exception as e:
+            self._send_json(502, {'ok': False, 'error': f'Failed to fetch devices: {e}'})
 
 
 def create_server(
@@ -761,10 +959,14 @@ _HTML_PAGE = """<!doctype html>
     </div>
 
     <div class="actions">
+      <button type="button" id="btn-konik-login" class="primary">Sign in with Konik (GitHub)</button>
+      <button type="button" id="btn-fetch-devices">Fetch Paired Devices</button>
       <button type="button" id="btn-test-conn">Test Connection</button>
       <button type="button" id="btn-refresh-jwt">Refresh JWT Now (Konik)</button>
       <button type="button" id="btn-restart-workers">Restart Workers</button>
     </div>
+
+    <div id="device-picker" class="preset-row" style="display:none;"></div>
 
     <form id="cfg-form"></form>
   </div>
@@ -824,6 +1026,7 @@ _HTML_PAGE = """<!doctype html>
       $('st-jwt-mask').textContent = jwt.masked || '(none)';
       $('st-jwt-exp').textContent = jwt.expires_at_utc || '-';
       $('btn-refresh-jwt').disabled = !!st.is_official_comma;
+      $('btn-konik-login').disabled = !!st.is_official_comma;
 
       const svcs = st.services || {};
       setSvcBadge($('svc-mediamtx'), svcs.mediamtx);
@@ -1089,6 +1292,61 @@ _HTML_PAGE = """<!doctype html>
       }
     });
 
+    async function fetchPairedDevices(showIfEmpty = true) {
+      const picker = $('device-picker');
+      try {
+        const resp = await fetch('/api/devices');
+        const data = await resp.json();
+        if (!resp.ok || !data.ok) {
+          if (showIfEmpty) showBanner(data.error || 'Could not fetch devices.', 'err');
+          return;
+        }
+        const devices = data.devices || [];
+        picker.innerHTML = '';
+        if (devices.length === 0) {
+          if (showIfEmpty) showBanner('No paired devices returned by account.', 'info');
+          picker.style.display = 'none';
+          return;
+        }
+        const label = document.createElement('span');
+        label.style.fontSize = '12px';
+        label.style.color = 'var(--muted)';
+        label.textContent = 'Paired Devices (click to select):';
+        picker.appendChild(label);
+        for (const d of devices) {
+          const btn = document.createElement('button');
+          btn.type = 'button';
+          const name = d.alias ? (d.alias + ' (' + d.dongle_id + ')') : d.dongle_id;
+          btn.textContent = name + (d.online ? ' [online]' : ' [offline]');
+          btn.addEventListener('click', () => {
+            const inp = $('field-COMMA_DONGLE_ID');
+            if (inp) inp.value = d.dongle_id;
+            showBanner('Selected Dongle ID ' + d.dongle_id + '. Click Save Configuration to apply.', 'info');
+          });
+          picker.appendChild(btn);
+        }
+        picker.style.display = 'flex';
+      } catch (e) {
+        if (showIfEmpty) showBanner('Failed to fetch devices: ' + e.message, 'err');
+      }
+    }
+
+    $('btn-konik-login').addEventListener('click', async () => {
+      try {
+        const resp = await fetch('/api/konik-oauth-url?host=' + encodeURIComponent(window.location.host));
+        const data = await resp.json();
+        if (!resp.ok || !data.ok || !data.url) {
+          showBanner(data.error || 'Failed to build Konik OAuth URL.', 'err');
+          return;
+        }
+        window.location.href = data.url;
+      } catch (e) {
+        showBanner('Konik login error: ' + e.message, 'err');
+      }
+    });
+
+    $('btn-fetch-devices').addEventListener('click', () => fetchPairedDevices(true));
+
     $('btn-restart-workers').addEventListener('click', async () => {
       try {
         const resp = await fetch('/api/restart', { method: 'POST', headers: {'Content-Type': 'application/json'}, body: '{}' });
@@ -1103,7 +1361,25 @@ _HTML_PAGE = """<!doctype html>
       }
     });
 
-    loadAll().catch(e => showBanner('Failed to initialize UI: ' + e.message, 'err'));
+    (async () => {
+      try {
+        const params = new URLSearchParams(window.location.search);
+        const oauthOk = params.get('oauth_ok');
+        const oauthErr = params.get('oauth_error');
+        if (oauthOk || oauthErr) {
+          window.history.replaceState({}, '', '/');
+        }
+        await loadAll();
+        if (oauthOk === '1') {
+          showBanner('Signed in with Konik! Fresh 90-day JWT saved and workers reloaded.', 'ok');
+          await fetchPairedDevices(false);
+        } else if (oauthErr) {
+          showBanner('Konik sign-in failed: ' + oauthErr, 'err');
+        }
+      } catch (e) {
+        showBanner('Failed to initialize UI: ' + e.message, 'err');
+      }
+    })();
   </script>
 </body>
 </html>

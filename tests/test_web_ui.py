@@ -383,6 +383,139 @@ class TestWebUiServer(unittest.TestCase):
         status_ok, _, _ = self._req('/api/status', headers={'Authorization': f'Basic {good_auth}'})
         self.assertEqual(status_ok, 200)
 
+    def test_konik_oauth_url_generation_and_validation(self):
+        status, _, raw = self._req('/api/konik-oauth-url?host=192.168.1.10:8084')
+        self.assertEqual(status, 200)
+        data = json.loads(raw)
+        self.assertTrue(data['ok'])
+        self.assertIn('client_id=Ov23liy0AI1YCd15pypf', data['url'])
+        self.assertIn('state=service%2C192.168.1.10%3A8084', data['url'])
+        self.assertIn('redirect_uri=https%3A%2F%2Fapi.konik.ai%2Fv2%2Fauth%2Fh%2Fredirect%2F', data['url'])
+
+        # Reject invalid hosts containing commas or slashes
+        for bad_host in ('evil.com,foo', '192.168.1.10/path', 'bad@host'):
+            b_status, _, _ = self._req(f'/api/konik-oauth-url?host={urllib.parse.quote(bad_host, safe="")}')
+            self.assertEqual(b_status, 400)
+
+    def test_konik_oauth_callback_success_saves_jwt_and_single_device(self):
+        import http.client
+
+        sup_pid_file = os.path.join(self.pid_dir, 'supervisor.pid')
+        with open(sup_pid_file, 'w', encoding='utf-8') as f:
+            f.write(str(os.getpid()))
+        with open(self.cache_path, 'w', encoding='utf-8') as f:
+            json.dump({'api_url': 'https://api.konik.ai', 'token': f'JWT {self.initial_jwt}'}, f)
+
+        oauth_jwt = make_jwt(exp=int(time.time()) + 86400 * 90, identity='konik_user')
+        mock_post_resp = MagicMock()
+        mock_post_resp.status_code = 200
+        mock_post_resp.content = b'{"access_token":"..."}'
+        mock_post_resp.json.return_value = {'access_token': oauth_jwt}
+
+        mock_dev_resp = MagicMock()
+        mock_dev_resp.status_code = 200
+        mock_dev_resp.json.return_value = [
+            {
+                'dongle_id': 'konik99887766554',
+                'alias': 'StarPilot',
+                'online': True,
+                'is_paired': True,
+                'device_type': 'tizi',
+                'public_key': 'ssh-rsa SECRET_PUBKEY',
+            }
+        ]
+
+        with (
+            patch('web_ui.requests.post', return_value=mock_post_resp) as mock_post,
+            patch('web_ui.requests.get', return_value=mock_dev_resp),
+            patch('web_ui.os.kill') as mock_kill,
+        ):
+            conn = http.client.HTTPConnection('127.0.0.1', self.port, timeout=5)
+            conn.request('GET', '/auth/?provider=h&code=testcode123')
+            resp = conn.getresponse()
+            body = resp.read().decode('utf-8')
+            location = resp.getheader('Location')
+            conn.close()
+
+        self.assertEqual(resp.status, 302)
+        self.assertEqual(location, '/?oauth_ok=1')
+        self.assertNotIn(oauth_jwt, body)
+        mock_post.assert_called_once_with(
+            'https://api.konik.ai/v2/auth/',
+            data={'code': 'testcode123', 'provider': 'h'},
+            timeout=15,
+        )
+        self.assertEqual(mock_kill.call_args_list[-1].args, (os.getpid(), signal.SIGUSR1))
+        self.assertFalse(os.path.exists(self.cache_path))
+
+        parsed = config_manager.parse_env_file(self.cfg_path)
+        self.assertEqual(parsed['COMMA_JWT_KEY'], oauth_jwt)
+        self.assertEqual(parsed['COMMA_DONGLE_ID'], 'konik99887766554')
+
+    def test_konik_oauth_callback_failure_leaves_config_untouched(self):
+        import http.client
+
+        with open(self.cfg_path, 'r', encoding='utf-8') as f:
+            before_cfg = f.read()
+
+        mock_post_resp = MagicMock()
+        mock_post_resp.status_code = 401
+        mock_post_resp.content = b'unauthorized'
+
+        with patch('web_ui.requests.post', return_value=mock_post_resp):
+            conn = http.client.HTTPConnection('127.0.0.1', self.port, timeout=5)
+            conn.request('GET', '/auth/?provider=h&code=badcode')
+            resp = conn.getresponse()
+            resp.read()
+            location = resp.getheader('Location')
+            conn.close()
+
+        self.assertEqual(resp.status, 302)
+        self.assertTrue(location.startswith('/?oauth_error='))
+        self.assertNotIn('badcode', location)
+        with open(self.cfg_path, 'r', encoding='utf-8') as f:
+            self.assertEqual(f.read(), before_cfg)
+
+    def test_get_devices_returns_sanitized_list(self):
+        mock_dev_resp = MagicMock()
+        mock_dev_resp.status_code = 200
+        mock_dev_resp.json.return_value = [
+            {
+                'dongle_id': 'konik11223344556',
+                'alias': 'Civic',
+                'online': True,
+                'is_paired': True,
+                'device_type': 'tizi',
+                'public_key': 'SHOULD_NOT_LEAK',
+            }
+        ]
+
+        with patch('web_ui.requests.get', return_value=mock_dev_resp) as mock_get:
+            status, _, raw = self._req('/api/devices')
+
+        self.assertEqual(status, 200)
+        data = json.loads(raw)
+        self.assertTrue(data['ok'])
+        self.assertEqual(
+            data['devices'],
+            [
+                {
+                    'dongle_id': 'konik11223344556',
+                    'alias': 'Civic',
+                    'online': True,
+                    'is_paired': True,
+                    'device_type': 'tizi',
+                }
+            ],
+        )
+        self.assertNotIn('SHOULD_NOT_LEAK', raw)
+        self.assertNotIn(self.initial_jwt, raw)
+        mock_get.assert_called_once_with(
+            'https://api.konik.ai/v1/me/devices',
+            headers={'Authorization': f'JWT {self.initial_jwt}'},
+            timeout=10,
+        )
+
 
 if __name__ == '__main__':
     unittest.main()

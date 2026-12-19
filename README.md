@@ -47,7 +47,7 @@ Open VLC, ffplay, or any RTSP client and connect to:
 ### 4. Web Configuration UI (Optional)
 Open `http://<server-ip>:8080` in your browser to manage settings without SSH or editing files manually:
 - **Zero-polling low-power design**: Loads once on open and updates only on click, generating zero idle CPU or network wakeups.
-- **Konik / Comma Setup**: Preset switcher, live Athena URL preview, Dongle ID & JWT configuration, and one-click connection test.
+- **Konik / Comma Setup**: 1-click **Sign in with Konik (GitHub)** OAuth flow (exchanges code directly for a 90-day JWT without headless browser overhead), **Fetch Paired Devices** picker, preset switcher, live Athena URL preview, and one-click connection test.
 - **JWT Health & Refresh**: Shows expiration timestamp, days remaining, and a manual **Refresh JWT Now** action for Konik's `/v2/user/token`.
 - **Live Worker Reload**: Applies changes cleanly to the downloader and MQTT bridge without interrupting MediaMTX.
 
