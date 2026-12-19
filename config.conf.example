@@ -1,13 +1,30 @@
 # ==========================================
-# REQUIRED: Comma.ai Connectivity
+# REQUIRED: Konik / Comma Connectivity
 # ==========================================
-# Your Comma.ai Dongle ID (found in Comma Connect)
+# Your Dongle ID (found in Konik at https://stable.konik.ai or Comma Connect)
 # NOTE: This can be overridden by the COMMA_DONGLE_ID environment variable
 COMMA_DONGLE_ID=your_dongle_id_here
 
-# Your Comma.ai JWT Key (found in Comma Connect)
+# Your JWT Key (found in Konik at https://stable.konik.ai or Comma Connect)
 # NOTE: This can be overridden by the COMMA_JWT_KEY environment variable
 COMMA_JWT_KEY=your_jwt_key_here
+
+# API Backend URL (defaults to Konik; set to https://api.commadotai.com for Comma Connect)
+# COMMA_API_URL=https://api.konik.ai
+
+# Optional Athena RPC Base URL (auto-derived from COMMA_API_URL if unset:
+# https://api.konik.ai/ws for Konik, https://athena.comma.ai for Comma Connect)
+# COMMA_ATHENA_URL=https://api.konik.ai/ws
+
+# Path to persist automatically refreshed JWT tokens
+# JWT_CACHE_PATH=/config/jwt.cache
+
+# Automatically roll/refresh 90-day JWTs via Konik /v2/user/token before expiry
+# Defaults to True for Konik/non-Comma backends, False for official Comma Connect
+# JWT_AUTO_REFRESH=True
+
+# Trigger proactive JWT refresh when fewer than N days remain before expiration
+# JWT_REFRESH_THRESHOLD_DAYS=30
 
 
 # ==========================================
@@ -94,3 +111,17 @@ COMMA_JWT_KEY=your_jwt_key_here
 
 # Automatically reverse-geocode GPS coordinates into human-readable street addresses
 # ENABLE_REVERSE_GEOCODE=True
+
+# ==========================================
+# OPTIONAL: Web Configuration UI
+# ==========================================
+# Set to False to disable the lightweight configuration Web UI
+# ENABLE_WEB_UI=True
+
+# Bind port and host for the Web Configuration UI
+# WEB_UI_PORT=8080
+# WEB_UI_HOST=0.0.0.0
+
+# Optional HTTP Basic Auth protection for the Web UI (disabled if password is empty)
+# WEB_UI_USER=admin
+# WEB_UI_PASSWORD=

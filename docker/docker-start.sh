@@ -56,36 +56,81 @@ if [ ! -f "/config/comma_downloads.db" ]; then
 fi
 
 # --- 5. Start Processes ---
+echo $$ > /tmp/supervisor.pid
+
 echo "Starting MediaMTX..."
 /usr/local/bin/mediamtx /tmp/mediamtx.yml &
 MEDIAMTX_PID=$!
+echo "$MEDIAMTX_PID" > /tmp/mediamtx.pid
 
 sleep 2
 
-DISABLE_COMMA=$(python3 -c "from comma_api import get_config; print(str(get_config('DISABLE_COMMA', False, bool)).lower())")
-if [ "$DISABLE_COMMA" != "true" ]; then
-  echo "Starting Comma Download script..."
-  python /app/src/comma_download.py &
-  COMMA_PID=$!
-fi
+COMMA_PID=""
+MQTT_PID=""
+WEB_UI_PID=""
 
-ENABLE_MQTT=$(python3 -c "from comma_api import get_config; print(str(get_config('ENABLE_MQTT', False, bool)).lower())")
-if [ "$ENABLE_MQTT" = "true" ]; then
-  echo "Starting Comma MQTT script..."
-  python /app/src/comma_mqtt.py &
-  MQTT_PID=$!
+stop_workers() {
+  if [ -n "$COMMA_PID" ] && kill -0 "$COMMA_PID" 2>/dev/null; then
+    kill "$COMMA_PID" 2>/dev/null
+    wait "$COMMA_PID" 2>/dev/null
+  fi
+  COMMA_PID=""
+  rm -f /tmp/comma_download.pid
+
+  if [ -n "$MQTT_PID" ] && kill -0 "$MQTT_PID" 2>/dev/null; then
+    kill "$MQTT_PID" 2>/dev/null
+    wait "$MQTT_PID" 2>/dev/null
+  fi
+  MQTT_PID=""
+  rm -f /tmp/comma_mqtt.pid
+}
+
+start_workers() {
+  stop_workers
+
+  DISABLE_COMMA=$(python3 -c "from config_manager import get_config; print(str(get_config('DISABLE_COMMA', False, bool)).lower())")
+  if [ "$DISABLE_COMMA" != "true" ]; then
+    echo "Starting Comma Download script..."
+    python /app/src/comma_download.py &
+    COMMA_PID=$!
+    echo "$COMMA_PID" > /tmp/comma_download.pid
+  fi
+
+  ENABLE_MQTT=$(python3 -c "from config_manager import get_config; print(str(get_config('ENABLE_MQTT', False, bool)).lower())")
+  if [ "$ENABLE_MQTT" = "true" ]; then
+    echo "Starting Comma MQTT script..."
+    python /app/src/comma_mqtt.py &
+    MQTT_PID=$!
+    echo "$MQTT_PID" > /tmp/comma_mqtt.pid
+  fi
+}
+
+start_workers
+
+ENABLE_WEB_UI=$(python3 -c "from config_manager import get_config; print(str(get_config('ENABLE_WEB_UI', True, bool)).lower())")
+if [ "$ENABLE_WEB_UI" = "true" ]; then
+  echo "Starting Web Configuration UI..."
+  python /app/src/web_ui.py &
+  WEB_UI_PID=$!
+  echo "$WEB_UI_PID" > /tmp/web_ui.pid
 fi
 
 cleanup() {
     echo "Shutting down..."
-    [ ! -z "$MEDIAMTX_PID" ] && kill $MEDIAMTX_PID 2>/dev/null
-    [ ! -z "$COMMA_PID" ] && kill $COMMA_PID 2>/dev/null
-    [ ! -z "$MQTT_PID" ] && kill $MQTT_PID 2>/dev/null
-    wait $MEDIAMTX_PID $COMMA_PID $MQTT_PID 2>/dev/null
+    [ -n "$WEB_UI_PID" ] && kill "$WEB_UI_PID" 2>/dev/null
+    [ -n "$MEDIAMTX_PID" ] && kill "$MEDIAMTX_PID" 2>/dev/null
+    [ -n "$COMMA_PID" ] && kill "$COMMA_PID" 2>/dev/null
+    [ -n "$MQTT_PID" ] && kill "$MQTT_PID" 2>/dev/null
+    wait $WEB_UI_PID $MEDIAMTX_PID $COMMA_PID $MQTT_PID 2>/dev/null
+    rm -f /tmp/supervisor.pid /tmp/mediamtx.pid /tmp/comma_download.pid /tmp/comma_mqtt.pid /tmp/web_ui.pid
     exit
 }
 
 trap cleanup SIGINT SIGTERM
-# Wait for the primary streaming server process (MediaMTX)
-wait $MEDIAMTX_PID
+trap 'echo "Reloading worker services..."; start_workers' USR1
+
+# Wait for the primary streaming server process (MediaMTX), resuming cleanly across USR1 traps
+while kill -0 "$MEDIAMTX_PID" 2>/dev/null; do
+  wait "$MEDIAMTX_PID" 2>/dev/null
+done
 cleanup

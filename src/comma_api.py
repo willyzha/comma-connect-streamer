@@ -2,77 +2,62 @@ import requests
 from requests.adapters import HTTPAdapter, Retry
 import logging
 import json
-from comma_auth import CommaAuth
+from comma_auth import CommaAuth, DEFAULT_API_URL, is_official_comma_api
+from config_manager import CONFIG_CANDIDATES, PLACEHOLDERS, get_config, is_valid_val
 import os
 import time
 import math
 from datetime import datetime, timezone
-from dotenv import load_dotenv, dotenv_values
-
-# Configuration file candidates in order of priority (visible config.conf preferred)
-CONFIG_CANDIDATES = [
-    '/config/config.conf',
-    '/config/config.env',
-    '/config/.env',
-    os.path.join(os.getcwd(), 'config.conf'),
-    os.path.join(os.getcwd(), 'config', 'config.conf'),
-    os.path.join(os.path.dirname(os.path.abspath(__file__)), 'config.conf'),
-    os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), 'config.conf'),
-    os.path.join(os.getcwd(), 'config.env'),
-    os.path.join(os.getcwd(), 'config', 'config.env'),
-    os.path.join(os.path.dirname(os.path.abspath(__file__)), 'config.env'),
-    os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), 'config.env'),
-    os.path.join(os.getcwd(), '.env'),
-    os.path.join(os.path.dirname(os.path.abspath(__file__)), '.env'),
-    os.path.join(os.path.dirname(os.path.abspath(__file__)), 'config', '.env'),
-    os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), 'config', '.env'),
-]
-
-# Load configuration from first available config files without destructive override
-for cfg_path in CONFIG_CANDIDATES:
-    if os.path.isfile(cfg_path):
-        load_dotenv(cfg_path)
-
-PLACEHOLDERS = {'your_dongle_id_here', 'your_jwt_key_here', 'JWT your_jwt_key_here', 'your_password', 'your_device_id'}
-
-def is_valid_val(v):
-    return v is not None and str(v).strip() != '' and str(v).strip() not in PLACEHOLDERS
-
-def get_config(key, fallback, type=str):
-    val = os.environ.get(key)
-    # If os.environ doesn't have a valid value (or has a placeholder), check config files directly
-    if not is_valid_val(val):
-        for env_path in CONFIG_CANDIDATES:
-            if os.path.isfile(env_path):
-                try:
-                    file_vals = dotenv_values(env_path)
-                    file_val = file_vals.get(key)
-                    if is_valid_val(file_val):
-                        val = file_val
-                        break
-                except Exception:
-                    pass
-
-    if is_valid_val(val):
-        val = str(val).strip()
-        if type == bool:
-            return val.lower() in ('true', '1', 't', 'y', 'yes')
-        if type == int:
-            try: return int(val)
-            except ValueError: return fallback
-        return val
-
-    return fallback
 
 DONGLE_ID = get_config('COMMA_DONGLE_ID', 'your_dongle_id_here')
 HTTP_REQUEST_RETRIES = get_config('HTTP_REQUEST_RETRIES', 10, type=int)
+
+
+def derive_athena_url(api_url: str) -> str:
+    """Derives the Athena JSON-RPC base URL from an API base URL."""
+    if is_official_comma_api(api_url):
+        return 'https://athena.comma.ai'
+    return f"{api_url.rstrip('/')}/ws"
+
+
+def get_default_jwt_cache_path():
+    """Returns a writable default path for the JWT cache, preferring /config on Unraid/Docker."""
+    candidates = [
+        '/config/jwt.cache',
+        os.path.join(os.getcwd(), 'config', 'jwt.cache'),
+        os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), 'config', 'jwt.cache'),
+        os.path.join(os.getcwd(), 'jwt.cache'),
+    ]
+    for c in candidates:
+        d = os.path.dirname(c)
+        if os.path.isdir(d) and os.access(d, os.W_OK):
+            return c
+        if os.path.isfile(c) and os.access(c, os.W_OK):
+            return c
+    return candidates[0]
+
+
+API_BASE_URL = get_config('COMMA_API_URL', DEFAULT_API_URL).rstrip('/')
+_configured_athena = get_config('COMMA_ATHENA_URL', None)
+ATHENA_BASE_URL = _configured_athena.rstrip('/') if _configured_athena else derive_athena_url(API_BASE_URL)
+JWT_CACHE_PATH = get_config('JWT_CACHE_PATH', get_default_jwt_cache_path())
+_auto_refresh_raw = get_config('JWT_AUTO_REFRESH', None)
+JWT_AUTO_REFRESH = (
+    (_auto_refresh_raw.lower() in ('true', '1', 't', 'y', 'yes'))
+    if _auto_refresh_raw is not None
+    else None
+)
+JWT_REFRESH_THRESHOLD_DAYS = get_config('JWT_REFRESH_THRESHOLD_DAYS', 30, type=int)
 
 # Initialize Auth
 auth = CommaAuth(
     jwt_key=get_config('COMMA_JWT_KEY', None),
     github_user=get_config('GITHUB_USER', None),
     github_pass=get_config('GITHUB_PASS', None),
-    cache_path=get_config('JWT_CACHE_PATH', '/data/jwt.cache')
+    cache_path=JWT_CACHE_PATH,
+    api_url=API_BASE_URL,
+    auto_refresh=JWT_AUTO_REFRESH,
+    refresh_threshold_days=JWT_REFRESH_THRESHOLD_DAYS,
 )
 
 logger = logging.getLogger('comma_api')
@@ -82,6 +67,7 @@ retries = Retry(total=HTTP_REQUEST_RETRIES,
                 backoff_factor=1,
                 status_forcelist=[ 500, 502, 503, 504 ])
 api_session.mount('https://', HTTPAdapter(max_retries=retries))
+api_session.mount('http://', HTTPAdapter(max_retries=retries))
 
 def make_api_request(url, raise_errors=True):
     """Makes an authenticated GET request to the Comma API with robust error handling and auto-refresh."""
@@ -201,8 +187,8 @@ def get_device_location(dongle_id=None):
         logger.error("COMMA_DONGLE_ID not set.")
         return None
 
-    # Step 1: Comma Connect Cloud API (preferred cloud check, zero load on physical device)
-    device_info = make_api_request(f"https://api.commadotai.com/v1.1/devices/{dev_id}/", raise_errors=False)
+    # Step 1: Cloud API (preferred cloud check, zero load on physical device)
+    device_info = make_api_request(f"{API_BASE_URL}/v1.1/devices/{dev_id}/", raise_errors=False)
 
     last_ping = device_info.get('last_athena_ping') if device_info else None
     now = time.time()
@@ -213,10 +199,10 @@ def get_device_location(dongle_id=None):
     ignition = False
     battery_voltage = _last_known_battery_voltage
 
-    # Only communicate with the physical Comma device if Comma Connect reports it has pinged recently (<= 180s)
+    # Only communicate with the physical device if the cloud API reports it has pinged recently (<= 180s)
     if ping_age <= 180:
         device_power = True
-        athena_url = f"https://athena.comma.ai/{dev_id}"
+        athena_url = f"{ATHENA_BASE_URL}/{dev_id}"
         try:
             # Query Athena deviceState for the master openpilot onroad/driving status
             resp = api_session.post(
@@ -262,9 +248,15 @@ def get_device_location(dongle_id=None):
             except Exception as e:
                 logger.debug(f"Athena pandaStates attempt failed: {e}")
 
-    # If vehicle is confirmed driving and Comma Prime is active, check Comma Connect cloud location
-    if device_state == 'driving' and device_info and device_info.get('prime') is True:
-        loc = make_api_request(f"https://api.commadotai.com/v1/devices/{dev_id}/location", raise_errors=False)
+    # If vehicle is confirmed driving and Comma Prime is active on official Comma Connect, use cloud /location.
+    # On Konik, /v1/devices/{id}/location returns last route DB coordinates rather than live GPS, so prefer Athena below.
+    if (
+        device_state == 'driving'
+        and is_official_comma_api(API_BASE_URL)
+        and device_info
+        and device_info.get('prime') is True
+    ):
+        loc = make_api_request(f"{API_BASE_URL}/v1/devices/{dev_id}/location", raise_errors=False)
         if loc and loc.get('lat') is not None and loc.get('lng') is not None:
             loc['source'] = 'prime_location'
             loc['device_power'] = device_power
@@ -277,7 +269,7 @@ def get_device_location(dongle_id=None):
     # If vehicle is confirmed driving, query live GPS from Athena (prefer internal gpsLocation)
     if device_state == 'driving':
         try:
-            athena_url = f"https://athena.comma.ai/{dev_id}"
+            athena_url = f"{ATHENA_BASE_URL}/{dev_id}"
             gps = None
             for svc in ('gpsLocation', 'gpsLocationExternal'):
                 try:
@@ -329,10 +321,10 @@ def get_device_location(dongle_id=None):
         except Exception as e:
             logger.debug(f"Athena GPS attempt failed: {e}")
 
-    # For Standby (shutdown timer) or Powered Off states, the car is parked.
-    # Prefer Comma Connect Cloud API for parked location without touching device.
+    # For Standby (shutdown timer) or Powered Off states (or if Athena GPS fails while driving),
+    # prefer Cloud API routes for latest known position without touching device.
     try:
-        routes_url = f"https://api.commadotai.com/v1/devices/{dev_id}/routes"
+        routes_url = f"{API_BASE_URL}/v1/devices/{dev_id}/routes"
         routes = make_api_request(routes_url, raise_errors=False)
         if routes and isinstance(routes, list) and len(routes) > 0:
             for route in routes[:10]:
@@ -343,7 +335,7 @@ def get_device_location(dongle_id=None):
                     lng = route.get('start_lng')
                 if lat is not None and lng is not None and (lat != 0 or lng != 0):
                     end_time_str = route.get('end_time') or route.get('start_time')
-                    t_ms = int(time.time() * 1000)
+                    t_ms = route.get('end_time_utc_millis') or route.get('start_time_utc_millis') or int(time.time() * 1000)
                     if end_time_str:
                         try:
                             clean_time = end_time_str
@@ -383,7 +375,19 @@ def get_device_location(dongle_id=None):
     except Exception as e:
         logger.error(f"Error fetching route fallback from Comma API: {e}")
 
-    # Fallback to metadata last_gps in device_info from Comma Connect Cloud
+    # Fallback to cloud /v1/devices/{id}/location if driving and Athena failed on non-Comma backends
+    if device_state == 'driving' and not is_official_comma_api(API_BASE_URL):
+        loc = make_api_request(f"{API_BASE_URL}/v1/devices/{dev_id}/location", raise_errors=False)
+        if loc and loc.get('lat') is not None and loc.get('lng') is not None and (loc.get('lat') != 0 or loc.get('lng') != 0):
+            loc['source'] = 'cloud_location'
+            loc['device_power'] = device_power
+            loc['device_state'] = device_state
+            loc['ignition'] = ignition
+            loc['battery_voltage'] = battery_voltage
+            save_location_cache(loc)
+            return loc
+
+    # Fallback to metadata last_gps in device_info from Cloud API
     if device_info:
         lat = device_info.get('last_gps_lat')
         lng = device_info.get('last_gps_lng')
@@ -394,7 +398,7 @@ def get_device_location(dongle_id=None):
                 'lng': float(lng),
                 'speed': device_info.get('last_gps_speed', 0),
                 'bearing': device_info.get('last_gps_bearing', 0),
-                'accuracy': device_info.get('last_gps_accuracy', 0),
+                'accuracy': device_info.get('last_gps_accuracy', device_info.get('last_gps_accur', 0)),
                 'altitude': 0,
                 'time': device_info.get('last_gps_time', int(time.time() * 1000)),
                 'source': 'device_cached',

@@ -25,8 +25,11 @@ Copy the example configuration file:
 cp config.conf.example config.conf
 ```
 Edit `config.conf` (or `config/config.conf`) and set your device details:
-* `COMMA_DONGLE_ID`: Your Comma 3/3X Dongle ID (found in Comma Connect).
-* `COMMA_JWT_KEY`: Your Comma.ai JWT token (from [jwt.comma.ai](https://jwt.comma.ai)).
+* `COMMA_DONGLE_ID`: Your Dongle ID (found in [Konik](https://stable.konik.ai) or Comma Connect).
+* `COMMA_JWT_KEY`: Your JWT token (from [Konik](https://stable.konik.ai) or [jwt.comma.ai](https://jwt.comma.ai)).
+* `COMMA_API_URL`: Defaults to Konik (`https://api.konik.ai`). Set to `https://api.commadotai.com` to use official Comma Connect instead.
+
+When connected to Konik, the streamer automatically rolls your 90-day JWT forward via `/v2/user/token` whenever fewer than `JWT_REFRESH_THRESHOLD_DAYS` (default: `30`) days remain, persisting the refreshed token to `JWT_CACHE_PATH` (default: `/config/jwt.cache`).
 
 *(Note: When mounting `./config:/config` in Docker, the container will automatically initialize `./config/config.conf` on first boot if it does not already exist).*
 
@@ -37,9 +40,16 @@ docker compose up --build -d
 
 ### 3. Access Video Stream
 Open VLC, ffplay, or any RTSP client and connect to:
-* **RTSP**: `rtsp://<server-ip>:8554/comma_dashcam`
+- **RTSP**: `rtsp://<server-ip>:8554/comma_dashcam`
 * **HLS**: `http://<server-ip>:8888/comma_dashcam`
 * **WebRTC**: `http://<server-ip>:8889/comma_dashcam`
+
+### 4. Web Configuration UI (Optional)
+Open `http://<server-ip>:8080` in your browser to manage settings without SSH or editing files manually:
+- **Zero-polling low-power design**: Loads once on open and updates only on click, generating zero idle CPU or network wakeups.
+- **Konik / Comma Setup**: Preset switcher, live Athena URL preview, Dongle ID & JWT configuration, and one-click connection test.
+- **JWT Health & Refresh**: Shows expiration timestamp, days remaining, and a manual **Refresh JWT Now** action for Konik's `/v2/user/token`.
+- **Live Worker Reload**: Applies changes cleanly to the downloader and MQTT bridge without interrupting MediaMTX.
 
 ## Home Assistant MQTT Integration
 
@@ -68,8 +78,13 @@ ENABLE_REVERSE_GEOCODE=True
 
 | Variable | Default | Description |
 |---|---|---|
-| `COMMA_DONGLE_ID` | Required | 16-character Comma Dongle ID |
-| `COMMA_JWT_KEY` | Required | Comma JWT token |
+| `COMMA_DONGLE_ID` | Required | 16-character Comma / Konik Dongle ID |
+| `COMMA_JWT_KEY` | Required | Konik or Comma JWT token |
+| `COMMA_API_URL` | `https://api.konik.ai` | Cloud API base URL (`https://api.commadotai.com` for Comma Connect) |
+| `COMMA_ATHENA_URL` | Auto-derived | Athena RPC base URL (`https://api.konik.ai/ws` for Konik, `https://athena.comma.ai` for Comma) |
+| `JWT_CACHE_PATH` | `/config/jwt.cache` | Persistent cache file for automatically refreshed JWTs |
+| `JWT_AUTO_REFRESH` | `True` (Konik) / `False` (Comma) | Enable rolling JWT refresh via `/v2/user/token` |
+| `JWT_REFRESH_THRESHOLD_DAYS` | `30` | Days before expiry to proactively refresh JWT |
 | `WRITE_TIMESTAMPS` | `True` | Burn-in timestamps and route info on stream |
 | `DISABLE_COMMA` | `False` | Disable driving clip downloader |
 | `TIME_RANGE_DAYS` | `3` | How many days back to search for driving clips |
@@ -84,3 +99,8 @@ ENABLE_REVERSE_GEOCODE=True
 | `LOCATION_POLL_INTERVAL` | `60` | Location polling interval in seconds |
 | `LOADING_PATH` | `/app/assets/loading.ts` | Path to loading video screen |
 | `OFFLINE_PATH` | `/app/assets/offline.ts` | Path to offline video screen |
+| `ENABLE_WEB_UI` | `True` | Enable lightweight HTTP configuration Web UI |
+| `WEB_UI_PORT` | `8080` | TCP port for the Web Configuration UI |
+| `WEB_UI_HOST` | `0.0.0.0` | Bind address for the Web Configuration UI |
+| `WEB_UI_USER` | `admin` | HTTP Basic Auth username when `WEB_UI_PASSWORD` is set |
+| `WEB_UI_PASSWORD` | Empty | Optional Basic Auth password for Web UI access |

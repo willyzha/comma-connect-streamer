@@ -49,8 +49,8 @@ ENV OFFLINE_PATH=/app/assets/offline.ts
 # Create necessary directories
 RUN mkdir -p /data/dashcam/clips /config
 
-# Expose ports for MediaMTX
-EXPOSE 8554 1935 8888 8889
+# Expose ports for MediaMTX and Web UI
+EXPOSE 8554 1935 8888 8889 8080
 
 # Entrypoint script
 RUN chmod +x /app/docker/docker-start.sh

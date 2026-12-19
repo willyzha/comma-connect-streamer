@@ -10,8 +10,10 @@ services:
       - "8888:8888"  # HLS
       - "8889:8889"  # WebRTC
       - "1935:1935"  # RTMP
+      - "8080:8080"  # Web Configuration UI
     environment:
       - DISABLE_COMMA=false
+      - COMMA_API_URL=https://api.konik.ai
     # Optionally pass config directly:
     # env_file:
     #   - config.conf

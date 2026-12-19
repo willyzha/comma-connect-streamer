@@ -18,12 +18,11 @@ from logging.handlers import RotatingFileHandler
 from dataclasses import dataclass 
 import sys
 import shutil
-from dotenv import load_dotenv
 from timezonefinder import TimezoneFinder
 from fifo_streamer import ClipsFifo, GenericSegment
 
 from comma_auth import CommaAuth
-from comma_api import make_api_request, DONGLE_ID, auth, get_config, api_session
+from comma_api import make_api_request, DONGLE_ID, auth, get_config, api_session, API_BASE_URL
 
 # CONFIGS (with ENV / config.conf overrides via comma_api)
 WRITE_TIMESTAMPS = get_config('WRITE_TIMESTAMPS', True, type=bool)
@@ -50,13 +49,15 @@ LOADING_PATH = get_config('LOADING_PATH', _default_loading)
 OFFLINE_PATH = get_config('OFFLINE_PATH', _default_offline)
 
 # Initialize logging globally
+_log_handlers = [logging.StreamHandler()]
+if os.path.isdir('/app') and os.access('/app', os.W_OK):
+  _log_handlers.insert(0, RotatingFileHandler(filename="/app/comma_download.log", maxBytes=1024*1024))
+
 logging.basicConfig(
   format='[%(asctime)s] [%(name)s] %(message)s',
   datefmt='%m/%d/%Y %I:%M:%S %p',
   level=LOG_LEVEL,
-  handlers=[
-    RotatingFileHandler(filename="/app/comma_download.log", maxBytes=1024*1024),
-    logging.StreamHandler()])
+  handlers=_log_handlers)
 
 # Helper to get logger
 logger = logging.getLogger('downloader')
@@ -195,12 +196,15 @@ def GetSegments(start_time=None, end_time=None, check_db=CHECK_DATABASE, db_inst
 
   logger.debug(f"Searching for segments from {start_millis} to {end_millis}...")
 
-  url = f"https://api.commadotai.com/v1/devices/{DONGLE_ID}/routes_segments?start={start_millis}&end={end_millis}"
+  url = f"{API_BASE_URL}/v1/devices/{DONGLE_ID}/routes_segments?start={start_millis}&end={end_millis}"
   
   try:
     routes_data = make_api_request(url)
   except Exception:
     # Error logged by make_api_request
+    return []
+
+  if not routes_data:
     return []
 
   segments = []
@@ -222,9 +226,14 @@ def GetSegments(start_time=None, end_time=None, check_db=CHECK_DATABASE, db_inst
         except Exception as e:
           logger.warning(f"Error determining timezone for route {route_name} at {start_lat}, {start_lng}: {e}")
 
+      seg_numbers = route.get('segment_numbers') or []
+      seg_starts = route.get('segment_start_times') or []
+      seg_ends = route.get('segment_end_times') or []
+      seg_index_map = {seg_num: idx for idx, seg_num in enumerate(seg_numbers)}
+
       # Find which specific segments in this route are missing from DB
       new_segment_indices = []
-      for i in route['segment_numbers']:
+      for i in seg_numbers:
         s_check = Segment(route_name, i, -1, -1, "", route_timezone)
         if not db.segment_exists(s_check):
           new_segment_indices.append(i)
@@ -237,9 +246,14 @@ def GetSegments(start_time=None, end_time=None, check_db=CHECK_DATABASE, db_inst
       download_urls = GetSegmentDownloadUrls(route_name)
 
       for i in new_segment_indices:
-        if i in download_urls.keys():
-          segment_start_time = route['segment_start_times'][i]
-          segment_end_time = route['segment_end_times'][i]
+        if i in download_urls:
+          pos = seg_index_map[i]
+          segment_start_time = (
+            seg_starts[pos] if pos < len(seg_starts) else route.get('start_time_utc_millis', 0)
+          )
+          segment_end_time = (
+            seg_ends[pos] if pos < len(seg_ends) else route.get('end_time_utc_millis', 0)
+          )
 
           if segment_end_time > end_millis:
             continue
@@ -263,18 +277,21 @@ def GetSegments(start_time=None, end_time=None, check_db=CHECK_DATABASE, db_inst
   return sorted(segments, key=lambda x: x.start_time)
 
 def GetSegmentDownloadUrls(route_fullname):
-  url = f"https://api.commadotai.com/v1/route/{route_fullname}/files"
+  url = f"{API_BASE_URL}/v1/route/{route_fullname}/files"
   
   try:
     files_data = make_api_request(url)
   except Exception:
     return {}
 
+  if not files_data:
+    return {}
+
   urls = {}
   for download_url in files_data.get('qcameras', []):
     logger.debug(f"Found qcamera URL: {download_url}")
     
-    match = re.search(r'--(\d+)--qcamera.ts', download_url)
+    match = re.search(r'(?:--|/)(\d+)(?:--|/)qcamera\.ts', download_url)
     if match:
       segment_index = int(match.group(1))
       logger.debug(f"Parsed segment index {segment_index} from URL")
@@ -317,7 +334,7 @@ def DownloadSegment(segment):
 def main():
   db = None
   try:
-    logger.info("Starting comma_download.py")
+    logger.info(f"Starting comma_download.py (API: {API_BASE_URL})")
     db = CommaDatabase()
     db.create()
     db.cleanup_unprocessed()
