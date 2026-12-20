@@ -11,7 +11,7 @@
 ## Features
 
 - **RTSP Video Stream**: Continuously streams recent dashcam clips via MediaMTX and Linux FIFOs with seamless fallback to "Offline" and "Loading" screens.
-- **HUD Overlays**: Burn-in timestamps and route metadata directly onto the video stream.
+- **HUD Overlays & Upscaling**: Burn-in timestamps and route metadata onto the video stream, with optional single-pass 2x Lanczos upscaling (`1052x660`), deblocking, and Contrast Adaptive Sharpening (`CAS`).
 - **Home Assistant MQTT Device Tracker**: Native GPS tracker with auto-discovery, interactive map positioning, zone tracking (`home` / `not_home`), live speed, bearing, and location source diagnostics.
 - **Multi-Tiered GPS Fallback**: Seamlessly resolves location using live Athena RPC, cached device GPS, or parked coordinates from the latest drive.
 - **Dockerized**: Easy single-container deployment with pre-built multi-service supervisor.
@@ -86,6 +86,8 @@ ENABLE_REVERSE_GEOCODE=True
 | `JWT_AUTO_REFRESH` | `True` (Konik) / `False` (Comma) | Enable rolling JWT refresh via `/v2/user/token` |
 | `JWT_REFRESH_THRESHOLD_DAYS` | `30` | Days before expiry to proactively refresh JWT |
 | `WRITE_TIMESTAMPS` | `True` | Burn-in timestamps and route info on stream |
+| `UPSCALE_VIDEO` | `True` | Apply deblock, light denoise, 2x Lanczos (`1052x660`), and CAS sharpening |
+| `UPSCALE_SHARPEN_STRENGTH` | `0.5` | Contrast Adaptive Sharpening strength (`0.3`, `0.5`, `0.7`, `0.9`) |
 | `DISABLE_COMMA` | `False` | Disable driving clip downloader |
 | `TIME_RANGE_DAYS` | `3` | How many days back to search for driving clips |
 | `ENABLE_MQTT` | `False` | Enable Home Assistant MQTT device tracker & sensors |

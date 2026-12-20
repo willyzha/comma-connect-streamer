@@ -492,18 +492,77 @@ class TestCommaApiAndDownloadKonik(unittest.TestCase):
             end_time=1700000060000,
             download_url='https://api.konik.ai/connectdata/x/y/3/qcamera.ts',
         )
-        with patch('comma_download.subprocess.call', return_value=0) as mock_call:
+
+        # Case 1: UPSCALE_VIDEO=True (default 2x Lanczos + deblock + hqdn3d + CAS + 2x font size)
+        with (
+            patch.object(comma_download, 'UPSCALE_VIDEO', True),
+            patch.object(comma_download, 'UPSCALE_SHARPEN_STRENGTH', '0.5'),
+            patch.object(comma_download, 'WRITE_TIMESTAMPS', True),
+            patch.object(comma_download, 'FONT_SIZE', 12),
+            patch('comma_download.subprocess.call', return_value=0) as mock_call,
+        ):
             comma_download.WriteTextVideo('/tmp/in.ts', '/tmp/out.ts', '2026-12-19 10\\:00 AM', seg)
 
         mock_call.assert_called_once()
         cmd = mock_call.call_args[0][0]
         joined = ' '.join(cmd)
+        self.assertIn('deblock=filter=weak:block=4', joined)
+        self.assertIn('hqdn3d=1.5:1.5:4:4', joined)
+        self.assertIn('scale=1052:660:flags=lanczos', joined)
+        self.assertIn('cas=0.5', joined)
+        self.assertIn('fontsize=24', joined)
         self.assertIn('-c:v libx264', joined)
         self.assertIn('-bf 0', joined)
         self.assertIn('-pix_fmt yuv420p', joined)
         self.assertIn('-f mpegts', joined)
         self.assertNotIn('mpeg2video', joined)
         self.assertNotIn('yuv422p', joined)
+
+        # Case 2: UPSCALE_VIDEO=False (native 526x330, original font size 12, no cas)
+        with (
+            patch.object(comma_download, 'UPSCALE_VIDEO', False),
+            patch.object(comma_download, 'WRITE_TIMESTAMPS', True),
+            patch.object(comma_download, 'FONT_SIZE', 12),
+            patch('comma_download.subprocess.call', return_value=0) as mock_call_off,
+        ):
+            comma_download.WriteTextVideo('/tmp/in.ts', '/tmp/out.ts', '2026-12-19 10\\:00 AM', seg)
+
+        joined_off = ' '.join(mock_call_off.call_args[0][0])
+        self.assertNotIn('scale=1052:660', joined_off)
+        self.assertNotIn('cas=', joined_off)
+        self.assertIn('fontsize=12', joined_off)
+
+    def test_prepare_upscaled_asset(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            src = os.path.join(tmpdir, 'loading.ts')
+            dst = os.path.join(tmpdir, 'loading_2x.ts')
+            with open(src, 'wb') as f:
+                f.write(b'dummy')
+
+            # When disabled, returns original path without calling ffmpeg
+            with (
+                patch.object(comma_download, 'UPSCALE_VIDEO', False),
+                patch('comma_download.subprocess.call') as mock_call_off,
+            ):
+                res_off = comma_download.prepare_upscaled_asset(src, dst)
+            self.assertEqual(res_off, src)
+            mock_call_off.assert_not_called()
+
+            # When enabled, invokes ffmpeg scale to 1052x660 and returns dst when created
+            def fake_ffmpeg(cmd, **kwargs):
+                with open(dst, 'wb') as f:
+                    f.write(b'scaled')
+                return 0
+
+            with (
+                patch.object(comma_download, 'UPSCALE_VIDEO', True),
+                patch('comma_download.subprocess.call', side_effect=fake_ffmpeg) as mock_call_on,
+            ):
+                res_on = comma_download.prepare_upscaled_asset(src, dst)
+            self.assertEqual(res_on, dst)
+            joined = ' '.join(mock_call_on.call_args[0][0])
+            self.assertIn('scale=1052:660:flags=lanczos', joined)
+            self.assertIn('-c:v libx264', joined)
 
 
 if __name__ == '__main__':

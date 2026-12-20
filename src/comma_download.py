@@ -26,6 +26,10 @@ from comma_api import make_api_request, DONGLE_ID, auth, get_config, api_session
 
 # CONFIGS (with ENV / config.conf overrides via comma_api)
 WRITE_TIMESTAMPS = get_config('WRITE_TIMESTAMPS', True, type=bool)
+UPSCALE_VIDEO = get_config('UPSCALE_VIDEO', True, type=bool)
+UPSCALE_SHARPEN_STRENGTH = get_config('UPSCALE_SHARPEN_STRENGTH', '0.5')
+UPSCALE_WIDTH = 1052
+UPSCALE_HEIGHT = 660
 DELETE_CLIPS = get_config('DELETE_CLIPS', True, type=bool)
 LOG_LEVEL_STR = get_config('LOG_LEVEL', 'INFO')
 LOG_LEVEL = getattr(logging, LOG_LEVEL_STR.upper(), logging.INFO)
@@ -80,21 +84,32 @@ class Segment:
     return self.route_name + "-" + str(self.segment_num)
 
 
-def WriteTextVideo(input_video: str, output_video: str, timestamp: str, segment: Segment):
+def _get_validated_cas_strength() -> str:
+  try:
+    val = float(str(UPSCALE_SHARPEN_STRENGTH).strip())
+    if 0.0 <= val <= 1.0:
+      return str(UPSCALE_SHARPEN_STRENGTH).strip()
+  except (ValueError, TypeError):
+    pass
+  return "0.5"
 
-  segment_str = segment.unique_name().replace('|','-')
-  drawtext_timestamp = f"drawtext=fontfile={FONT_PATH}:text='{timestamp}':fontcolor=white:fontsize={FONT_SIZE}:box=1:boxcolor=black@0.2:boxborderw=5:x=(w-text_w)-3:y=(h-text_h)-5"
-  drawtext_segment = f"drawtext=fontfile={FONT_PATH}:text='{segment_str}':fontcolor=white:fontsize={FONT_SIZE}:box=1:boxcolor=black@0.2:boxborderw=5:x=3:y=(h-text_h)-5"
+
+def prepare_upscaled_asset(src_path: str, dst_path: str) -> str:
+  """Pre-scales loading/offline fallback assets to 1052x660 H.264 so FIFO stream-copy stays resolution-matched."""
+  if not UPSCALE_VIDEO or not src_path or not os.path.isfile(src_path):
+    return src_path
+
+  dst_dir = os.path.dirname(os.path.abspath(dst_path))
+  if dst_dir:
+    os.makedirs(dst_dir, exist_ok=True)
 
   cmd = [
     FFMPEG_PATH,
     "-loglevel", "error",
     "-nostats",
     "-y",
-    "-i",
-    input_video,
-    "-vf",
-    f"[in]{drawtext_timestamp},{drawtext_segment}[out]",
+    "-i", src_path,
+    "-vf", f"scale={UPSCALE_WIDTH}:{UPSCALE_HEIGHT}:flags=lanczos",
     "-c:v", "libx264",
     "-preset", "veryfast",
     "-crf", "18",
@@ -106,7 +121,63 @@ def WriteTextVideo(input_video: str, output_video: str, timestamp: str, segment:
     "-x264-params", "repeat-headers=1:scenecut=0",
     "-an",
     "-f", "mpegts",
-    output_video]
+    dst_path,
+  ]
+  ret = subprocess.call(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.STDOUT)
+  if ret == 0 and os.path.isfile(dst_path):
+    return dst_path
+
+  logger.error(f"ffmpeg prepare_upscaled_asset exited with code {ret} for {src_path}; using original asset.")
+  return src_path
+
+
+def WriteTextVideo(input_video: str, output_video: str, timestamp: str, segment: Segment):
+
+  filters = []
+  if UPSCALE_VIDEO:
+    sharpen = _get_validated_cas_strength()
+    filters.extend([
+      "deblock=filter=weak:block=4",
+      "hqdn3d=1.5:1.5:4:4",
+      f"scale={UPSCALE_WIDTH}:{UPSCALE_HEIGHT}:flags=lanczos",
+      f"cas={sharpen}",
+    ])
+    effective_font_size = FONT_SIZE * 2
+    box_border = 8
+  else:
+    effective_font_size = FONT_SIZE
+    box_border = 5
+
+  if WRITE_TIMESTAMPS:
+    segment_str = segment.unique_name().replace('|','-')
+    drawtext_timestamp = f"drawtext=fontfile={FONT_PATH}:text='{timestamp}':fontcolor=white:fontsize={effective_font_size}:box=1:boxcolor=black@0.2:boxborderw={box_border}:x=(w-text_w)-3:y=(h-text_h)-5"
+    drawtext_segment = f"drawtext=fontfile={FONT_PATH}:text='{segment_str}':fontcolor=white:fontsize={effective_font_size}:box=1:boxcolor=black@0.2:boxborderw={box_border}:x=3:y=(h-text_h)-5"
+    filters.extend([drawtext_timestamp, drawtext_segment])
+
+  cmd = [
+    FFMPEG_PATH,
+    "-loglevel", "error",
+    "-nostats",
+    "-y",
+    "-i",
+    input_video,
+  ]
+  if filters:
+    cmd.extend(["-vf", ",".join(filters)])
+  cmd.extend([
+    "-c:v", "libx264",
+    "-preset", "veryfast",
+    "-crf", "18",
+    "-bf", "0",
+    "-pix_fmt", "yuv420p",
+    "-profile:v", "high",
+    "-r", "20",
+    "-g", "20",
+    "-x264-params", "repeat-headers=1:scenecut=0",
+    "-an",
+    "-f", "mpegts",
+    output_video,
+  ])
   ret = subprocess.call(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.STDOUT)
   if ret != 0:
     logger.error(f"ffmpeg WriteTextVideo exited with code {ret} for {input_video}")
@@ -335,16 +406,19 @@ def DownloadSegment(segment):
 def main():
   db = None
   try:
-    logger.info(f"Starting comma_download.py (API: {API_BASE_URL})")
+    logger.info(f"Starting comma_download.py (API: {API_BASE_URL}, upscale={UPSCALE_VIDEO}, cas={UPSCALE_SHARPEN_STRENGTH})")
     db = CommaDatabase()
     db.create()
     db.cleanup_unprocessed()
+    asset_cache_dir = os.path.dirname(DOWNLOAD_PATH.rstrip('/')) or '/dev/shm/dashcam'
+    active_loading_path = prepare_upscaled_asset(LOADING_PATH, os.path.join(asset_cache_dir, 'loading_2x.ts'))
+    active_offline_path = prepare_upscaled_asset(OFFLINE_PATH, os.path.join(asset_cache_dir, 'offline_2x.ts'))
     fifo = ClipsFifo(
         fifo_path=FIFO_PATH,
-        loading_clip_path=LOADING_PATH,
-        offline_clip_bytes_source=OFFLINE_PATH,
+        loading_clip_path=active_loading_path,
+        offline_clip_bytes_source=active_offline_path,
         delete_clips=DELETE_CLIPS,
-        write_timestamps=WRITE_TIMESTAMPS,
+        write_timestamps=(WRITE_TIMESTAMPS or UPSCALE_VIDEO),
         write_text_video_func=WriteTextVideo,
         mark_segment_processed_func=db.mark_segment_processed,
         segment_dataclass=Segment

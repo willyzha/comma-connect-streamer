@@ -135,6 +135,23 @@ CONFIG_SCHEMA = [
         'description': 'Overlay local timestamps and route segment metadata onto video clips.',
     },
     {
+        'key': 'UPSCALE_VIDEO',
+        'section': 'stream',
+        'label': 'Upscale & Sharpen Video (2x)',
+        'type': 'bool',
+        'default': True,
+        'description': 'Apply ffmpeg deblock, light 3D denoise, 2x Lanczos upscale (1052x660), and Contrast Adaptive Sharpening (CAS).',
+    },
+    {
+        'key': 'UPSCALE_SHARPEN_STRENGTH',
+        'section': 'stream',
+        'label': 'Sharpen Strength (CAS)',
+        'type': 'select',
+        'choices': ['0.3', '0.5', '0.7', '0.9'],
+        'default': '0.5',
+        'description': 'Contrast Adaptive Sharpening strength when 2x upscaling is enabled (0.3 subtle, 0.5 balanced, 0.7 strong, 0.9 aggressive).',
+    },
+    {
         'key': 'DELETE_CLIPS',
         'section': 'stream',
         'label': 'Delete Streamed Clips',

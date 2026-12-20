@@ -33,6 +33,10 @@ COMMA_JWT_KEY=your_jwt_key_here
 # Set to False to disable "burn-in" timestamps and metadata
 # WRITE_TIMESTAMPS=True
 
+# Apply ffmpeg deblock, light denoise, 2x Lanczos upscale (1052x660), and CAS sharpening
+# UPSCALE_VIDEO=True
+# UPSCALE_SHARPEN_STRENGTH=0.5
+
 # Set to True to disable the Comma download script entirely
 # DISABLE_COMMA=false
 
