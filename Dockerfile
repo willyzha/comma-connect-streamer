@@ -52,7 +52,7 @@ RUN mkdir -p /data/dashcam/clips /config
 # Expose ports for MediaMTX and Web UI
 EXPOSE 8554 1935 8888 8889 8080
 
-# Entrypoint script
-RUN chmod +x /app/docker/docker-start.sh
+# Entrypoint and stream helper scripts
+RUN chmod +x /app/docker/docker-start.sh /app/docker/stream-fifo.sh
 
 CMD ["/app/docker/docker-start.sh"]

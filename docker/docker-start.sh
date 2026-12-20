@@ -40,7 +40,7 @@ echo "Generating ephemeral mediamtx.yml in /tmp..."
 cat <<EOF > /tmp/mediamtx.yml
 paths:
   comma_dashcam:
-    runOnInit: ffmpeg -loglevel error -fflags +discardcorrupt -i /dev/shm/new_clip.fifo -c:v copy -bsf:v 'setts=dts=N/(20*TB):pts=N/(20*TB)' -f mpegts - | ffmpeg -loglevel error -re -i - -c:v copy -f mpegts udp://238.0.0.1:1234?pkt_size=1316
+    runOnInit: /app/docker/stream-fifo.sh
     runOnInitRestart: yes
     source: udp://238.0.0.1:1234
 rtspAddress: :8554
