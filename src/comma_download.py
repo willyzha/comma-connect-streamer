@@ -88,27 +88,28 @@ def WriteTextVideo(input_video: str, output_video: str, timestamp: str, segment:
 
   cmd = [
     FFMPEG_PATH,
-    "-loglevel", "quiet",
+    "-loglevel", "error",
     "-nostats",
     "-y",
     "-i",
-    input_video, 
+    input_video,
     "-vf",
     f"[in]{drawtext_timestamp},{drawtext_segment}[out]",
-    "-vcodec", "mpeg2video",
-    "-b:v", "11000k",
-    "-maxrate", "11000k",
-    "-minrate", "11000k",
-    "-r", "50",
-    "-top", "1",
-#    "-crf", "18",
-#    "-qscale:v", "0",
-    "-acodec", "copy",
-    "-pix_fmt", "yuv422p",
-    "-vtag", "xd5c",
+    "-c:v", "libx264",
+    "-preset", "veryfast",
+    "-crf", "18",
+    "-bf", "0",
+    "-pix_fmt", "yuv420p",
+    "-profile:v", "high",
+    "-r", "20",
+    "-g", "20",
+    "-x264-params", "repeat-headers=1:scenecut=0",
+    "-an",
+    "-f", "mpegts",
     output_video]
-  subprocess.call(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.STDOUT)
-#  subprocess.call(cmd)
+  ret = subprocess.call(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.STDOUT)
+  if ret != 0:
+    logger.error(f"ffmpeg WriteTextVideo exited with code {ret} for {input_video}")
 
 class CommaDatabase:
   def __init__(self):

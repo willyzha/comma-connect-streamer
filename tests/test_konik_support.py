@@ -484,6 +484,27 @@ class TestCommaApiAndDownloadKonik(unittest.TestCase):
         finally:
             db.close()
 
+    def test_write_text_video_uses_single_pass_h264(self):
+        seg = comma_download.Segment(
+            route_name='1234567890abcdef|0000008c--8a84371aea',
+            segment_num=3,
+            start_time=1700000000000,
+            end_time=1700000060000,
+            download_url='https://api.konik.ai/connectdata/x/y/3/qcamera.ts',
+        )
+        with patch('comma_download.subprocess.call', return_value=0) as mock_call:
+            comma_download.WriteTextVideo('/tmp/in.ts', '/tmp/out.ts', '2026-12-19 10\\:00 AM', seg)
+
+        mock_call.assert_called_once()
+        cmd = mock_call.call_args[0][0]
+        joined = ' '.join(cmd)
+        self.assertIn('-c:v libx264', joined)
+        self.assertIn('-bf 0', joined)
+        self.assertIn('-pix_fmt yuv420p', joined)
+        self.assertIn('-f mpegts', joined)
+        self.assertNotIn('mpeg2video', joined)
+        self.assertNotIn('yuv422p', joined)
+
 
 if __name__ == '__main__':
     unittest.main()
