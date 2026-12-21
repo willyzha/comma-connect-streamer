@@ -30,6 +30,14 @@ UPSCALE_VIDEO = get_config('UPSCALE_VIDEO', True, type=bool)
 UPSCALE_SHARPEN_STRENGTH = get_config('UPSCALE_SHARPEN_STRENGTH', '0.5')
 UPSCALE_WIDTH = 1052
 UPSCALE_HEIGHT = 660
+DEWARP_FISHEYE = get_config('DEWARP_FISHEYE', False, type=bool)
+DEWARP_FOV = get_config('DEWARP_FOV', '100')
+DEWARP_FOV_MAP = {
+  '90': (90, 61),
+  '100': (100, 68),
+  '105': (105, 71),
+  '110': (110, 74),
+}
 DELETE_CLIPS = get_config('DELETE_CLIPS', True, type=bool)
 LOG_LEVEL_STR = get_config('LOG_LEVEL', 'INFO')
 LOG_LEVEL = getattr(logging, LOG_LEVEL_STR.upper(), logging.INFO)
@@ -94,6 +102,14 @@ def _get_validated_cas_strength() -> str:
   return "0.5"
 
 
+def _build_dewarp_filter(target_w: int | None = None, target_h: int | None = None) -> str:
+  h_fov, v_fov = DEWARP_FOV_MAP.get(str(DEWARP_FOV).strip(), DEWARP_FOV_MAP['100'])
+  base = f"v360=input=fisheye:output=flat:ih_fov=130:iv_fov=85:h_fov={h_fov}:v_fov={v_fov}"
+  if target_w and target_h:
+    return f"{base}:w={target_w}:h={target_h}"
+  return base
+
+
 def prepare_upscaled_asset(src_path: str, dst_path: str) -> str:
   """Pre-scales loading/offline fallback assets to 1052x660 H.264 so FIFO stream-copy stays resolution-matched."""
   if not UPSCALE_VIDEO or not src_path or not os.path.isfile(src_path):
@@ -139,12 +155,18 @@ def WriteTextVideo(input_video: str, output_video: str, timestamp: str, segment:
     filters.extend([
       "deblock=filter=weak:block=4",
       "hqdn3d=1.5:1.5:4:4",
-      f"scale={UPSCALE_WIDTH}:{UPSCALE_HEIGHT}:flags=lanczos",
-      f"cas={sharpen}",
     ])
+    if DEWARP_FISHEYE:
+      filters.append(_build_dewarp_filter(UPSCALE_WIDTH, UPSCALE_HEIGHT))
+    else:
+      filters.append(f"scale={UPSCALE_WIDTH}:{UPSCALE_HEIGHT}:flags=lanczos")
+    if float(sharpen) > 0.0:
+      filters.append(f"cas={sharpen}")
     effective_font_size = FONT_SIZE * 2
     box_border = 8
   else:
+    if DEWARP_FISHEYE:
+      filters.append(_build_dewarp_filter())
     effective_font_size = FONT_SIZE
     box_border = 5
 
@@ -406,7 +428,10 @@ def DownloadSegment(segment):
 def main():
   db = None
   try:
-    logger.info(f"Starting comma_download.py (API: {API_BASE_URL}, upscale={UPSCALE_VIDEO}, cas={UPSCALE_SHARPEN_STRENGTH})")
+    logger.info(
+        f"Starting comma_download.py (API: {API_BASE_URL}, upscale={UPSCALE_VIDEO}, "
+        f"cas={UPSCALE_SHARPEN_STRENGTH}, dewarp={DEWARP_FISHEYE}, dewarp_fov={DEWARP_FOV})"
+    )
     db = CommaDatabase()
     db.create()
     db.cleanup_unprocessed()
@@ -418,7 +443,7 @@ def main():
         loading_clip_path=active_loading_path,
         offline_clip_bytes_source=active_offline_path,
         delete_clips=DELETE_CLIPS,
-        write_timestamps=(WRITE_TIMESTAMPS or UPSCALE_VIDEO),
+        write_timestamps=(WRITE_TIMESTAMPS or UPSCALE_VIDEO or DEWARP_FISHEYE),
         write_text_video_func=WriteTextVideo,
         mark_segment_processed_func=db.mark_segment_processed,
         segment_dataclass=Segment

@@ -87,7 +87,9 @@ ENABLE_REVERSE_GEOCODE=True
 | `JWT_REFRESH_THRESHOLD_DAYS` | `30` | Days before expiry to proactively refresh JWT |
 | `WRITE_TIMESTAMPS` | `True` | Burn-in timestamps and route info on stream |
 | `UPSCALE_VIDEO` | `True` | Apply deblock, light denoise, 2x Lanczos (`1052x660`), and CAS sharpening |
-| `UPSCALE_SHARPEN_STRENGTH` | `0.5` | Contrast Adaptive Sharpening strength (`0.3`, `0.5`, `0.7`, `0.9`) |
+| `UPSCALE_SHARPEN_STRENGTH` | `0.5` | Contrast Adaptive Sharpening strength (`0.0`, `0.3`, `0.5`, `0.7`, `0.9`) |
+| `DEWARP_FISHEYE` | `False` | Rectify Comma 3/3X wide-angle fisheye clips into a flat rectangle (`v360`) |
+| `DEWARP_FOV` | `100` | Rectilinear horizontal FOV in degrees (`90`, `100`, `105`, `110`) |
 | `DISABLE_COMMA` | `False` | Disable driving clip downloader |
 | `TIME_RANGE_DAYS` | `3` | How many days back to search for driving clips |
 | `ENABLE_MQTT` | `False` | Enable Home Assistant MQTT device tracker & sensors |

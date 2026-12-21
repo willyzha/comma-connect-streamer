@@ -564,6 +564,73 @@ class TestCommaApiAndDownloadKonik(unittest.TestCase):
             self.assertIn('scale=1052:660:flags=lanczos', joined)
             self.assertIn('-c:v libx264', joined)
 
+    def test_dewarp_fisheye_filters_and_validation(self):
+        import config_manager
+
+        seg = comma_download.Segment(
+            route_name='1234567890abcdef|0000008c--8a84371aea',
+            segment_num=4,
+            start_time=1700000000000,
+            end_time=1700000060000,
+            download_url='https://api.konik.ai/connectdata/x/y/4/qcamera.ts',
+        )
+
+        # Case 1: DEWARP_FISHEYE=True + UPSCALE_VIDEO=True replaces redundant scale with v360 w=1052:h=660
+        with (
+            patch.object(comma_download, 'UPSCALE_VIDEO', True),
+            patch.object(comma_download, 'UPSCALE_SHARPEN_STRENGTH', '0.5'),
+            patch.object(comma_download, 'DEWARP_FISHEYE', True),
+            patch.object(comma_download, 'DEWARP_FOV', '100'),
+            patch.object(comma_download, 'WRITE_TIMESTAMPS', True),
+            patch('comma_download.subprocess.call', return_value=0) as mock_call,
+        ):
+            comma_download.WriteTextVideo('/tmp/in.ts', '/tmp/out.ts', '2026-12-21 00\\:45 AM', seg)
+
+        joined = ' '.join(mock_call.call_args[0][0])
+        self.assertIn('v360=input=fisheye:output=flat:ih_fov=130:iv_fov=85:h_fov=100:v_fov=68:w=1052:h=660', joined)
+        self.assertNotIn('scale=1052:660:flags=lanczos', joined)
+        self.assertIn('cas=0.5', joined)
+
+        # Case 2: UPSCALE_SHARPEN_STRENGTH='0.0' omits cas= cleanly; UPSCALE_VIDEO=False keeps native dims
+        with (
+            patch.object(comma_download, 'UPSCALE_VIDEO', True),
+            patch.object(comma_download, 'UPSCALE_SHARPEN_STRENGTH', '0.0'),
+            patch.object(comma_download, 'DEWARP_FISHEYE', True),
+            patch.object(comma_download, 'DEWARP_FOV', 'invalid_fov'),
+            patch('comma_download.subprocess.call', return_value=0) as mock_zero_cas,
+        ):
+            comma_download.WriteTextVideo('/tmp/in.ts', '/tmp/out.ts', '2026-12-21 00\\:45 AM', seg)
+
+        joined_zero = ' '.join(mock_zero_cas.call_args[0][0])
+        self.assertIn('h_fov=100:v_fov=68:w=1052:h=660', joined_zero)
+        self.assertNotIn('cas=', joined_zero)
+
+        with (
+            patch.object(comma_download, 'UPSCALE_VIDEO', False),
+            patch.object(comma_download, 'DEWARP_FISHEYE', True),
+            patch.object(comma_download, 'DEWARP_FOV', '105'),
+            patch('comma_download.subprocess.call', return_value=0) as mock_no_upscale,
+        ):
+            comma_download.WriteTextVideo('/tmp/in.ts', '/tmp/out.ts', '2026-12-21 00\\:45 AM', seg)
+
+        joined_no_up = ' '.join(mock_no_upscale.call_args[0][0])
+        self.assertIn('v360=input=fisheye:output=flat:ih_fov=130:iv_fov=85:h_fov=105:v_fov=71', joined_no_up)
+        self.assertNotIn(':w=1052:h=660', joined_no_up)
+
+        # Case 3: config_manager schema validation
+        cleaned, errors = config_manager.validate_updates({
+            'DEWARP_FISHEYE': 'true',
+            'DEWARP_FOV': '105',
+            'UPSCALE_SHARPEN_STRENGTH': '0.0',
+        })
+        self.assertEqual(errors, [])
+        self.assertEqual(cleaned['DEWARP_FISHEYE'], 'True')
+        self.assertEqual(cleaned['DEWARP_FOV'], '105')
+        self.assertEqual(cleaned['UPSCALE_SHARPEN_STRENGTH'], '0.0')
+
+        _, bad_errors = config_manager.validate_updates({'DEWARP_FOV': '180'})
+        self.assertTrue(any('DEWARP_FOV' in e for e in bad_errors))
+
 
 if __name__ == '__main__':
     unittest.main()
