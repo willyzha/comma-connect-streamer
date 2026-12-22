@@ -137,10 +137,19 @@ CONFIG_SCHEMA = [
     {
         'key': 'UPSCALE_VIDEO',
         'section': 'stream',
-        'label': 'Upscale & Sharpen Video (2x)',
+        'label': 'Normalize & Sharpen Video (1052x660)',
         'type': 'bool',
         'default': True,
-        'description': 'Apply ffmpeg deblock, light 3D denoise, 2x Lanczos upscale (1052x660), and Contrast Adaptive Sharpening (CAS).',
+        'description': 'Dynamically detect input resolution: upscale low-res clips (e.g. 526x330) to 1052x660 Lanczos, skip redundant scaling on native 1052x660 clips, and apply Contrast Adaptive Sharpening (CAS).',
+    },
+    {
+        'key': 'VIDEO_DENOISE_MODE',
+        'section': 'stream',
+        'label': 'Denoise & Deblock Filter',
+        'type': 'select',
+        'choices': ['auto', 'off', 'on'],
+        'default': 'auto',
+        'description': 'Control deblock + hqdn3d temporal denoise: auto (only on low-res clips smaller than 1052x660; off on native high-res for sharper license plates), off (never denoise), or on (always denoise when processing is enabled).',
     },
     {
         'key': 'UPSCALE_SHARPEN_STRENGTH',

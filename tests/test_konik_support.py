@@ -631,6 +631,148 @@ class TestCommaApiAndDownloadKonik(unittest.TestCase):
         _, bad_errors = config_manager.validate_updates({'DEWARP_FOV': '180'})
         self.assertTrue(any('DEWARP_FOV' in e for e in bad_errors))
 
+    def test_probe_video_resolution(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            sample = os.path.join(tmpdir, 'clip.ts')
+            with open(sample, 'wb') as f:
+                f.write(b'dummy')
+
+            ok_1052 = MagicMock(returncode=0, stdout='1052x660\n')
+            with patch('comma_download.subprocess.run', return_value=ok_1052) as mock_run:
+                self.assertEqual(comma_download.probe_video_resolution(sample), (1052, 660))
+            self.assertIn('csv=p=0:s=x', mock_run.call_args[0][0])
+
+            ok_526 = MagicMock(returncode=0, stdout='526x330\r\n')
+            with patch('comma_download.subprocess.run', return_value=ok_526):
+                self.assertEqual(comma_download.probe_video_resolution(sample), (526, 330))
+
+            malformed = MagicMock(returncode=0, stdout='not_a_res\n')
+            with patch('comma_download.subprocess.run', return_value=malformed):
+                self.assertEqual(comma_download.probe_video_resolution(sample), (None, None))
+
+            failed = MagicMock(returncode=1, stdout='')
+            with patch('comma_download.subprocess.run', return_value=failed):
+                self.assertEqual(comma_download.probe_video_resolution(sample), (None, None))
+
+            with patch('comma_download.subprocess.run', side_effect=FileNotFoundError('ffprobe missing')):
+                self.assertEqual(comma_download.probe_video_resolution(sample), (None, None))
+
+            self.assertEqual(comma_download.probe_video_resolution(os.path.join(tmpdir, 'missing.ts')), (None, None))
+
+    def test_dynamic_resolution_and_denoise_modes(self):
+        import config_manager
+
+        seg = comma_download.Segment(
+            route_name='1234567890abcdef|0000008c--8a84371aea',
+            segment_num=5,
+            start_time=1700000000000,
+            end_time=1700000060000,
+            download_url='https://api.konik.ai/connectdata/x/y/5/qcamera.ts',
+        )
+
+        # auto + 1052x660: skip deblock, hqdn3d, and redundant scale; keep cas=0.5 & fontsize=24
+        with (
+            patch.object(comma_download, 'UPSCALE_VIDEO', True),
+            patch.object(comma_download, 'VIDEO_DENOISE_MODE', 'auto'),
+            patch.object(comma_download, 'UPSCALE_SHARPEN_STRENGTH', '0.5'),
+            patch.object(comma_download, 'DEWARP_FISHEYE', False),
+            patch.object(comma_download, 'WRITE_TIMESTAMPS', True),
+            patch.object(comma_download, 'FONT_SIZE', 12),
+            patch('comma_download.probe_video_resolution', return_value=(1052, 660)),
+            patch('comma_download.subprocess.call', return_value=0) as mock_call,
+        ):
+            comma_download.WriteTextVideo('/tmp/in.ts', '/tmp/out.ts', '2026-12-22 02\\:40 AM', seg)
+        joined = ' '.join(mock_call.call_args[0][0])
+        self.assertNotIn('deblock=', joined)
+        self.assertNotIn('hqdn3d=', joined)
+        self.assertNotIn('scale=1052:660', joined)
+        self.assertIn('cas=0.5', joined)
+        self.assertIn('fontsize=24', joined)
+
+        # auto + 526x330 (StarPilot revert): enable deblock, hqdn3d, and upscale
+        with (
+            patch.object(comma_download, 'UPSCALE_VIDEO', True),
+            patch.object(comma_download, 'VIDEO_DENOISE_MODE', 'auto'),
+            patch.object(comma_download, 'UPSCALE_SHARPEN_STRENGTH', '0.5'),
+            patch.object(comma_download, 'DEWARP_FISHEYE', False),
+            patch.object(comma_download, 'WRITE_TIMESTAMPS', True),
+            patch.object(comma_download, 'FONT_SIZE', 12),
+            patch('comma_download.probe_video_resolution', return_value=(526, 330)),
+            patch('comma_download.subprocess.call', return_value=0) as mock_call,
+        ):
+            comma_download.WriteTextVideo('/tmp/in.ts', '/tmp/out.ts', '2026-12-22 02\\:40 AM', seg)
+        joined = ' '.join(mock_call.call_args[0][0])
+        self.assertIn('deblock=filter=weak:block=4', joined)
+        self.assertIn('hqdn3d=1.5:1.5:4:4', joined)
+        self.assertIn('scale=1052:660:flags=lanczos', joined)
+        self.assertIn('cas=0.5', joined)
+        self.assertIn('fontsize=24', joined)
+
+        # auto + 1280x800: skip denoise, scale down to 1052x660
+        with (
+            patch.object(comma_download, 'UPSCALE_VIDEO', True),
+            patch.object(comma_download, 'VIDEO_DENOISE_MODE', 'auto'),
+            patch.object(comma_download, 'UPSCALE_SHARPEN_STRENGTH', '0.5'),
+            patch.object(comma_download, 'DEWARP_FISHEYE', False),
+            patch('comma_download.probe_video_resolution', return_value=(1280, 800)),
+            patch('comma_download.subprocess.call', return_value=0) as mock_call,
+        ):
+            comma_download.WriteTextVideo('/tmp/in.ts', '/tmp/out.ts', '2026-12-22 02\\:40 AM', seg)
+        joined = ' '.join(mock_call.call_args[0][0])
+        self.assertNotIn('deblock=', joined)
+        self.assertNotIn('hqdn3d=', joined)
+        self.assertIn('scale=1052:660:flags=lanczos', joined)
+
+        # off + 526x330: skip denoise, keep upscale
+        with (
+            patch.object(comma_download, 'UPSCALE_VIDEO', True),
+            patch.object(comma_download, 'VIDEO_DENOISE_MODE', 'off'),
+            patch.object(comma_download, 'UPSCALE_SHARPEN_STRENGTH', '0.5'),
+            patch.object(comma_download, 'DEWARP_FISHEYE', False),
+            patch('comma_download.probe_video_resolution', return_value=(526, 330)),
+            patch('comma_download.subprocess.call', return_value=0) as mock_call,
+        ):
+            comma_download.WriteTextVideo('/tmp/in.ts', '/tmp/out.ts', '2026-12-22 02\\:40 AM', seg)
+        joined = ' '.join(mock_call.call_args[0][0])
+        self.assertNotIn('deblock=', joined)
+        self.assertNotIn('hqdn3d=', joined)
+        self.assertIn('scale=1052:660:flags=lanczos', joined)
+
+        # on + 1052x660: force denoise, skip redundant scale
+        with (
+            patch.object(comma_download, 'UPSCALE_VIDEO', True),
+            patch.object(comma_download, 'VIDEO_DENOISE_MODE', 'on'),
+            patch.object(comma_download, 'UPSCALE_SHARPEN_STRENGTH', '0.5'),
+            patch.object(comma_download, 'DEWARP_FISHEYE', False),
+            patch('comma_download.probe_video_resolution', return_value=(1052, 660)),
+            patch('comma_download.subprocess.call', return_value=0) as mock_call,
+        ):
+            comma_download.WriteTextVideo('/tmp/in.ts', '/tmp/out.ts', '2026-12-22 02\\:40 AM', seg)
+        joined = ' '.join(mock_call.call_args[0][0])
+        self.assertIn('deblock=filter=weak:block=4', joined)
+        self.assertIn('hqdn3d=1.5:1.5:4:4', joined)
+        self.assertNotIn('scale=1052:660', joined)
+
+        # UPSCALE_VIDEO=False + high-res input scales overlay font cleanly
+        with (
+            patch.object(comma_download, 'UPSCALE_VIDEO', False),
+            patch.object(comma_download, 'WRITE_TIMESTAMPS', True),
+            patch.object(comma_download, 'FONT_SIZE', 12),
+            patch('comma_download.probe_video_resolution', return_value=(1052, 660)),
+            patch('comma_download.subprocess.call', return_value=0) as mock_call,
+        ):
+            comma_download.WriteTextVideo('/tmp/in.ts', '/tmp/out.ts', '2026-12-22 02\\:40 AM', seg)
+        joined = ' '.join(mock_call.call_args[0][0])
+        self.assertIn('fontsize=24', joined)
+
+        # config_manager validation for VIDEO_DENOISE_MODE
+        for mode in ('auto', 'off', 'on'):
+            cleaned, errors = config_manager.validate_updates({'VIDEO_DENOISE_MODE': mode})
+            self.assertEqual(errors, [])
+            self.assertEqual(cleaned['VIDEO_DENOISE_MODE'], mode)
+        _, bad_mode_errors = config_manager.validate_updates({'VIDEO_DENOISE_MODE': 'ultra'})
+        self.assertTrue(any('VIDEO_DENOISE_MODE' in e for e in bad_mode_errors))
+
 
 class TestCommaMqttRetry(unittest.TestCase):
     def test_connect_mqtt_with_retry_exponential_backoff_and_success(self):

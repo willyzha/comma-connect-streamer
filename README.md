@@ -86,7 +86,8 @@ ENABLE_REVERSE_GEOCODE=True
 | `JWT_AUTO_REFRESH` | `True` (Konik) / `False` (Comma) | Enable rolling JWT refresh via `/v2/user/token` |
 | `JWT_REFRESH_THRESHOLD_DAYS` | `30` | Days before expiry to proactively refresh JWT |
 | `WRITE_TIMESTAMPS` | `True` | Burn-in timestamps and route info on stream |
-| `UPSCALE_VIDEO` | `True` | Apply deblock, light denoise, 2x Lanczos (`1052x660`), and CAS sharpening |
+| `UPSCALE_VIDEO` | `True` | Dynamically detect input resolution, normalize to `1052x660` (skip redundant scaling on native `1052x660`), and apply CAS sharpening |
+| `VIDEO_DENOISE_MODE` | `auto` | Control `deblock` + `hqdn3d` temporal denoise: `auto` (only on clips smaller than `1052x660`), `off`, or `on` |
 | `UPSCALE_SHARPEN_STRENGTH` | `0.5` | Contrast Adaptive Sharpening strength (`0.0`, `0.3`, `0.5`, `0.7`, `0.9`) |
 | `DEWARP_FISHEYE` | `False` | Rectify Comma 3/3X wide-angle fisheye clips into a flat rectangle (`v360`) |
 | `DEWARP_FOV` | `100` | Rectilinear horizontal FOV in degrees (`90`, `100`, `105`, `110`) |

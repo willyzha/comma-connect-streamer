@@ -30,6 +30,7 @@ from status_card import StatusCardRenderer
 # CONFIGS (with ENV / config.conf overrides via comma_api)
 WRITE_TIMESTAMPS = get_config('WRITE_TIMESTAMPS', True, type=bool)
 UPSCALE_VIDEO = get_config('UPSCALE_VIDEO', True, type=bool)
+VIDEO_DENOISE_MODE = str(get_config('VIDEO_DENOISE_MODE', 'auto')).strip().lower()
 UPSCALE_SHARPEN_STRENGTH = get_config('UPSCALE_SHARPEN_STRENGTH', '0.5')
 UPSCALE_WIDTH = 1052
 UPSCALE_HEIGHT = 660
@@ -64,6 +65,7 @@ DATABASE_PATH = get_config('DATABASE_PATH', '/config/comma_downloads.db')
 FIFO_PATH = get_config('FIFO_PATH', '/dev/shm/new_clip.fifo')
 DOWNLOAD_PATH = get_config('DOWNLOAD_PATH', '/dev/shm/dashcam/clips')
 FFMPEG_PATH = get_config('FFMPEG_PATH', '/usr/bin/ffmpeg')
+FFPROBE_PATH = get_config('FFPROBE_PATH', None)
 FONT_PATH = get_config('FONT_PATH', '/usr/share/fonts/roboto/Roboto-Thin.ttf')
 FONT_SIZE = get_config('FONT_SIZE', 12, type=int)
 _root_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -113,6 +115,53 @@ def _get_validated_cas_strength() -> str:
   except (ValueError, TypeError):
     pass
   return "0.5"
+
+
+def _get_validated_denoise_mode() -> str:
+  mode = str(VIDEO_DENOISE_MODE).strip().lower()
+  if mode in ('auto', 'off', 'on'):
+    return mode
+  return 'auto'
+
+
+def _resolve_ffprobe_path() -> str:
+  if FFPROBE_PATH:
+    return str(FFPROBE_PATH).strip()
+  if FFMPEG_PATH:
+    ffmpeg_dir = os.path.dirname(str(FFMPEG_PATH).strip())
+    if ffmpeg_dir:
+      candidate = os.path.join(ffmpeg_dir, 'ffprobe')
+      if os.path.isfile(candidate):
+        return candidate
+  return 'ffprobe'
+
+
+def probe_video_resolution(video_path: str) -> tuple[int | None, int | None]:
+  """Probe input video width and height via ffprobe; returns (None, None) on failure."""
+  if not video_path or not os.path.isfile(video_path):
+    return (None, None)
+  cmd = [
+    _resolve_ffprobe_path(),
+    "-v", "error",
+    "-select_streams", "v:0",
+    "-show_entries", "stream=width,height",
+    "-of", "csv=p=0:s=x",
+    video_path,
+  ]
+  try:
+    res = subprocess.run(cmd, capture_output=True, text=True, timeout=10)
+    if res.returncode != 0:
+      return (None, None)
+    for line in (res.stdout or "").splitlines():
+      line = line.strip()
+      if "x" in line:
+        w_str, h_str = line.split("x", 1)
+        w, h = int(w_str.strip()), int(h_str.strip())
+        if w > 0 and h > 0:
+          return (w, h)
+  except (OSError, ValueError, subprocess.TimeoutExpired) as e:
+    logger.debug(f"ffprobe resolution check failed for {video_path}: {e}")
+  return (None, None)
 
 
 def _build_dewarp_filter(target_w: int | None = None, target_h: int | None = None) -> str:
@@ -167,26 +216,43 @@ def prepare_upscaled_asset(src_path: str, dst_path: str, max_duration: int | Non
 
 def WriteTextVideo(input_video: str, output_video: str, timestamp: str, segment: Segment):
 
+  in_w, in_h = probe_video_resolution(input_video)
   filters = []
   if UPSCALE_VIDEO:
     sharpen = _get_validated_cas_strength()
-    filters.extend([
-      "deblock=filter=weak:block=4",
-      "hqdn3d=1.5:1.5:4:4",
-    ])
+    denoise_mode = _get_validated_denoise_mode()
+    needs_upscale = (in_w is None or in_h is None or in_w < UPSCALE_WIDTH or in_h < UPSCALE_HEIGHT)
+    needs_scale = (in_w != UPSCALE_WIDTH or in_h != UPSCALE_HEIGHT)
+    apply_denoise = (denoise_mode == 'on') or (denoise_mode == 'auto' and needs_upscale)
+    if apply_denoise:
+      filters.extend([
+        "deblock=filter=weak:block=4",
+        "hqdn3d=1.5:1.5:4:4",
+      ])
     if DEWARP_FISHEYE:
       filters.append(_build_dewarp_filter(UPSCALE_WIDTH, UPSCALE_HEIGHT))
-    else:
+    elif needs_scale:
       filters.append(f"scale={UPSCALE_WIDTH}:{UPSCALE_HEIGHT}:flags=lanczos")
     if float(sharpen) > 0.0:
       filters.append(f"cas={sharpen}")
     effective_font_size = FONT_SIZE * 2
     box_border = 8
+    in_res_str = f"{in_w}x{in_h}" if in_w and in_h else "unknown"
+    logger.info(
+      f"Processing clip {segment.unique_name()} "
+      f"(input={in_res_str}, target={UPSCALE_WIDTH}x{UPSCALE_HEIGHT}, "
+      f"denoise={apply_denoise} [{denoise_mode}], "
+      f"scale={needs_scale and not DEWARP_FISHEYE}, cas={sharpen})"
+    )
   else:
     if DEWARP_FISHEYE:
       filters.append(_build_dewarp_filter())
-    effective_font_size = FONT_SIZE
-    box_border = 5
+    if in_w is not None and in_w >= 900:
+      effective_font_size = FONT_SIZE * 2
+      box_border = 8
+    else:
+      effective_font_size = FONT_SIZE
+      box_border = 5
 
   if WRITE_TIMESTAMPS:
     segment_str = segment.unique_name().replace('|','-')
@@ -448,7 +514,8 @@ def main():
   try:
     logger.info(
         f"Starting comma_download.py (API: {API_BASE_URL}, upscale={UPSCALE_VIDEO}, "
-        f"cas={UPSCALE_SHARPEN_STRENGTH}, dewarp={DEWARP_FISHEYE}, dewarp_fov={DEWARP_FOV}, "
+        f"denoise={VIDEO_DENOISE_MODE}, cas={UPSCALE_SHARPEN_STRENGTH}, "
+        f"dewarp={DEWARP_FISHEYE}, dewarp_fov={DEWARP_FOV}, "
         f"idle_mode={IDLE_STREAM_MODE}, dynamic_card={DYNAMIC_OFFLINE_CARD})"
     )
     db = CommaDatabase()
