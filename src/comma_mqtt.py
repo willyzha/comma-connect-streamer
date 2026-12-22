@@ -2,6 +2,7 @@ import time
 import json
 import logging
 import os
+import signal
 import requests
 from datetime import datetime, timezone
 
@@ -431,6 +432,38 @@ def get_location():
     return get_device_location()
 
 
+def connect_mqtt_with_retry(
+    client,
+    host: str,
+    port: int,
+    keepalive: int = 60,
+    initial_delay: int = 5,
+    max_delay: int = 60,
+    sleep_fn=time.sleep,
+) -> bool:
+    """Connect to the MQTT broker, retrying transient startup/outage failures with exponential backoff."""
+    if hasattr(client, 'reconnect_delay_set'):
+        client.reconnect_delay_set(min_delay=initial_delay, max_delay=max_delay)
+
+    delay = initial_delay
+    while True:
+        logger.info(f"Connecting to MQTT Broker at {host}:{port}...")
+        try:
+            client.connect(host, port, keepalive)
+            return True
+        except (KeyboardInterrupt, SystemExit):
+            logger.info("Stopping comma_mqtt while waiting for MQTT broker...")
+            return False
+        except Exception as e:
+            logger.error(f"Could not connect to MQTT Broker at {host}:{port}: {e}. Retrying in {delay}s...")
+            try:
+                sleep_fn(delay)
+            except (KeyboardInterrupt, SystemExit):
+                logger.info("Stopping comma_mqtt while waiting for MQTT broker...")
+                return False
+            delay = min(delay * 2, max_delay)
+
+
 def main():
     global DONGLE_ID
     if mqtt is None:
@@ -458,11 +491,12 @@ def main():
     status_topic = f"{MQTT_STATE_PREFIX}/{DONGLE_ID}/status"
     client.will_set(status_topic, "offline", retain=True)
 
-    logger.info(f"Connecting to MQTT Broker at {MQTT_HOST}:{MQTT_PORT}...")
-    try:
-        client.connect(MQTT_HOST, MQTT_PORT, 60)
-    except Exception as e:
-        logger.error(f"Could not connect to MQTT Broker at {MQTT_HOST}:{MQTT_PORT}: {e}")
+    def _handle_sigterm(_signum, _frame):
+        raise KeyboardInterrupt()
+
+    signal.signal(signal.SIGTERM, _handle_sigterm)
+
+    if not connect_mqtt_with_retry(client, MQTT_HOST, MQTT_PORT, keepalive=60):
         return
 
     client.loop_start()
@@ -516,7 +550,10 @@ def main():
     except KeyboardInterrupt:
         logger.info("Stopping comma_mqtt...")
     finally:
-        client.publish(status_topic, "offline", retain=True)
+        try:
+            client.publish(status_topic, "offline", retain=True)
+        except Exception:
+            pass
         client.loop_stop()
         client.disconnect()
 

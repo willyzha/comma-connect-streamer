@@ -632,5 +632,72 @@ class TestCommaApiAndDownloadKonik(unittest.TestCase):
         self.assertTrue(any('DEWARP_FOV' in e for e in bad_errors))
 
 
+class TestCommaMqttRetry(unittest.TestCase):
+    def test_connect_mqtt_with_retry_exponential_backoff_and_success(self):
+        import comma_mqtt
+
+        client = MagicMock()
+        client.connect.side_effect = [
+            OSError(101, 'Network is unreachable'),
+            OSError(111, 'Connection refused'),
+            OSError(101, 'Network is unreachable'),
+            0,
+        ]
+        sleeps = []
+
+        ok = comma_mqtt.connect_mqtt_with_retry(
+            client,
+            '192.168.1.9',
+            1883,
+            keepalive=60,
+            initial_delay=5,
+            max_delay=60,
+            sleep_fn=sleeps.append,
+        )
+
+        self.assertTrue(ok)
+        self.assertEqual(sleeps, [5, 10, 20])
+        self.assertEqual(client.connect.call_count, 4)
+        client.reconnect_delay_set.assert_called_once_with(min_delay=5, max_delay=60)
+
+    def test_connect_mqtt_with_retry_caps_backoff_at_max_delay(self):
+        import comma_mqtt
+
+        client = MagicMock()
+        client.connect.side_effect = [OSError('down')] * 6 + [0]
+        sleeps = []
+
+        ok = comma_mqtt.connect_mqtt_with_retry(
+            client,
+            '192.168.1.9',
+            1883,
+            initial_delay=5,
+            max_delay=60,
+            sleep_fn=sleeps.append,
+        )
+
+        self.assertTrue(ok)
+        self.assertEqual(sleeps, [5, 10, 20, 40, 60, 60])
+
+    def test_connect_mqtt_with_retry_exits_cleanly_on_interrupt(self):
+        import comma_mqtt
+
+        client = MagicMock()
+        client.connect.side_effect = OSError('down')
+
+        def raise_interrupt(_delay):
+            raise KeyboardInterrupt()
+
+        ok = comma_mqtt.connect_mqtt_with_retry(
+            client,
+            '192.168.1.9',
+            1883,
+            sleep_fn=raise_interrupt,
+        )
+
+        self.assertFalse(ok)
+        self.assertEqual(client.connect.call_count, 1)
+
+
 if __name__ == '__main__':
     unittest.main()
