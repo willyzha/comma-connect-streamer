@@ -204,8 +204,30 @@ def build_status_payload(
             'downloader': {'enabled': not disable_comma, 'running': dl_up, 'pid': dl_pid},
             'mqtt': {'enabled': enable_mqtt, 'running': mqtt_up, 'pid': mqtt_pid},
         },
+        'stream': _read_stream_state(dl_up),
         'last_location': last_location,
     }
+
+
+def _read_stream_state(dl_up: bool) -> dict:
+    default_state = {'active': False, 'queued_clips': 0, 'paused_manual_off': False}
+    if not dl_up:
+        return default_state
+    state_path = '/dev/shm/dashcam/stream_state.json'
+    if not os.path.isfile(state_path):
+        return default_state
+    try:
+        with open(state_path, 'r', encoding='utf-8') as f:
+            raw = json.load(f)
+        if not isinstance(raw, dict):
+            return default_state
+        return {
+            'active': bool(raw.get('active', False)),
+            'queued_clips': max(0, int(raw.get('queued_clips', 0) or 0)),
+            'paused_manual_off': bool(raw.get('paused_manual_off', False)),
+        }
+    except Exception:
+        return default_state
 
 
 def build_config_payload(config_path: str | None = None) -> dict:

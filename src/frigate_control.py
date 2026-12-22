@@ -214,6 +214,9 @@ class FrigateController:
     def _availability_topic(self) -> str:
         return f"{self.topic_prefix}/available"
 
+    def _enabled_state_topic(self) -> str:
+        return f"{self.topic_prefix}/{self.camera_name}/enabled/state"
+
     def _handle_availability_message(
         self,
         topic: str,
@@ -241,9 +244,31 @@ class FrigateController:
             return True
         return False
 
+    def _handle_enabled_state_message(
+        self,
+        topic: str,
+        payload: str,
+        retain: bool,
+        on_camera_enabled_change,
+    ) -> bool:
+        expected_topic = self._enabled_state_topic()
+        if str(topic or '').strip() != expected_topic or retain:
+            return False
+        state = str(payload or '').strip().upper()
+        if state not in ('ON', 'OFF'):
+            return False
+        enabled = (state == 'ON')
+        if on_camera_enabled_change is not None:
+            try:
+                on_camera_enabled_change(enabled)
+            except Exception as e:
+                logger.error("Error in on_camera_enabled_change callback: %s", e)
+        return True
+
     def start_availability_watcher(
         self,
         on_frigate_online,
+        on_camera_enabled_change=None,
         initial_delay: float = 5.0,
         max_delay: float = 60.0,
     ) -> bool:
@@ -255,6 +280,11 @@ class FrigateController:
 
         def _watch():
             avail_topic = self._availability_topic()
+            enabled_topic = self._enabled_state_topic()
+            watch_enabled = (
+                on_camera_enabled_change is not None
+                and self.mode == 'frigate_auto_disable'
+            )
             client = self._client_factory()
             if client is None:
                 logger.warning("paho-mqtt is unavailable; cannot watch %s.", avail_topic)
@@ -273,8 +303,12 @@ class FrigateController:
 
             def _on_connect(c, _userdata, _flags, rc, *_args):
                 if rc == 0:
+                    topics = [avail_topic]
                     c.subscribe(avail_topic)
-                    logger.info("Subscribed to Frigate birth topic: %s", avail_topic)
+                    if watch_enabled:
+                        c.subscribe(enabled_topic)
+                        topics.append(enabled_topic)
+                    logger.info("Subscribed to Frigate MQTT topic(s): %s", ", ".join(topics))
                 else:
                     logger.warning("Frigate birth watcher MQTT connect returned rc=%s", rc)
 
@@ -282,14 +316,14 @@ class FrigateController:
                 try:
                     raw = msg.payload
                     text = raw.decode('utf-8', errors='replace') if isinstance(raw, (bytes, bytearray)) else str(raw or '')
-                    self._handle_availability_message(
-                        str(msg.topic),
-                        text,
-                        bool(getattr(msg, 'retain', False)),
-                        on_frigate_online,
-                    )
+                    topic = str(msg.topic)
+                    retain = bool(getattr(msg, 'retain', False))
+                    if self._handle_availability_message(topic, text, retain, on_frigate_online):
+                        return
+                    if watch_enabled:
+                        self._handle_enabled_state_message(topic, text, retain, on_camera_enabled_change)
                 except Exception as e:
-                    logger.debug("Error handling Frigate availability message: %s", e)
+                    logger.debug("Error handling Frigate MQTT message: %s", e)
 
             client.on_connect = _on_connect
             client.on_message = _on_message

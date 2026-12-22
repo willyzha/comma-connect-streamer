@@ -161,6 +161,25 @@ class TestFrigateController(unittest.TestCase):
         self.assertFalse(ctrl._handle_availability_message('other/available', 'online', False, cb))
         self.assertEqual(calls, ['online', 'online'])
 
+    def test_enabled_state_message_handling(self):
+        ctrl, _ = self._make_controller('frigate_auto_disable')
+        events = []
+
+        # Retained OFF/ON ignored
+        self.assertFalse(ctrl._handle_enabled_state_message('frigate/comma_dashcam/enabled/state', 'OFF', True, events.append))
+        self.assertFalse(ctrl._handle_enabled_state_message('frigate/comma_dashcam/enabled/state', 'ON', True, events.append))
+        self.assertEqual(events, [])
+
+        # Live OFF and ON delivered as booleans
+        self.assertTrue(ctrl._handle_enabled_state_message('frigate/comma_dashcam/enabled/state', 'OFF', False, events.append))
+        self.assertTrue(ctrl._handle_enabled_state_message('frigate/comma_dashcam/enabled/state', 'on', False, events.append))
+        self.assertEqual(events, [False, True])
+
+        # Invalid payload and unrelated topic ignored
+        self.assertFalse(ctrl._handle_enabled_state_message('frigate/comma_dashcam/enabled/state', 'MAYBE', False, events.append))
+        self.assertFalse(ctrl._handle_enabled_state_message('frigate/other/enabled/state', 'OFF', False, events.append))
+        self.assertEqual(events, [False, True])
+
 
 class TestStatusCardRenderer(unittest.TestCase):
     def test_format_status_text_fields(self):
@@ -579,6 +598,235 @@ class TestOnDemandClipsFifo(unittest.TestCase):
                     os.close(rfd2)
             finally:
                 fifo.Stop()
+
+    def test_manual_off_mid_clip_interrupts_pauses_and_resumes_in_order(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            fifo_path = os.path.join(tmpdir, 'manual_off.fifo')
+            loading_path = os.path.join(tmpdir, 'loading.ts')
+            clip1_path = os.path.join(tmpdir, 'clip1.ts')
+            clip2_path = os.path.join(tmpdir, 'clip2.ts')
+            state_path = os.path.join(tmpdir, 'stream_state.json')
+            os.mkfifo(fifo_path)
+            with open(loading_path, 'wb') as f:
+                f.write(b'[PRE]')
+            # Make clip1 larger than one write chunk so write() is interruptible
+            with open(clip1_path, 'wb') as f:
+                f.write(b'1' * 4096)
+            with open(clip2_path, 'wb') as f:
+                f.write(b'2' * 2048)
+
+            processed = []
+            start_calls = []
+            stop_reader = threading.Event()
+            eof_seen = threading.Event()
+            reader_mode = {'phase': 1}
+            phase2_bytes = bytearray()
+
+            class _SlowFifo(ClipsFifo):
+                def _write_bytes_interruptible(self, fifo_fp, data):
+                    if reader_mode['phase'] == 1 and data.startswith(b'1'):
+                        # Trigger manual OFF mid-write
+                        self.notify_camera_enabled_state(False)
+                    return super()._write_bytes_interruptible(fifo_fp, data)
+
+            fifo = _SlowFifo(
+                fifo_path=fifo_path,
+                loading_clip_path=loading_path,
+                offline_clip_bytes_source=b'[CARD]',
+                delete_clips=False,
+                write_timestamps=False,
+                mark_segment_processed_func=lambda s: processed.append(s.segment_num),
+                on_demand=True,
+                on_stream_start=lambda: start_calls.append(time.monotonic()),
+                on_stream_idle=lambda: None,
+                is_reader_ready_func=lambda: True,
+                offline_bytes_provider=lambda: b'[CARD]',
+                preroll_seconds=0,
+                tail_seconds=0,
+                chunk_duration_seconds=0.1,
+                idle_poll_interval=0.05,
+                fifo_open_timeout_s=5.0,
+                idle_disconnect_grace_s=0.0,
+                idle_pre_disable_delay_s=0.0,
+                manual_off_cooldown_s=60.0,
+                state_file_path=state_path,
+                write_chunk_size=1024,
+            )
+
+            try:
+                def reader_phase1():
+                    rfd = os.open(fifo_path, os.O_RDONLY)
+                    try:
+                        while not stop_reader.is_set():
+                            chunk = os.read(rfd, 4096)
+                            if not chunk:
+                                eof_seen.set()
+                                break
+                    finally:
+                        os.close(rfd)
+
+                t1 = threading.Thread(target=reader_phase1, daemon=True)
+                t1.start()
+
+                fifo.AddClip(GenericSegment('r1', 1, 1000, 2000, 'u1'), clip1_path)
+                fifo.AddClip(GenericSegment('r1', 2, 2000, 3000, 'u2'), clip2_path)
+
+                self.assertTrue(eof_seen.wait(timeout=5.0))
+                t1.join(timeout=2.0)
+                time.sleep(0.25)
+
+                # Must NOT mark clip1 processed, and must reflect paused_manual_off=True
+                self.assertEqual(processed, [])
+                with open(state_path, 'r', encoding='utf-8') as f:
+                    st = json.load(f)
+                self.assertFalse(st['active'])
+                self.assertTrue(st['paused_manual_off'])
+                self.assertGreaterEqual(st['queued_clips'], 2)
+
+                # Toggle camera back ON -> must resume clip1 then clip2 in strict order
+                reader_mode['phase'] = 2
+                def reader_phase2():
+                    rfd = os.open(fifo_path, os.O_RDONLY)
+                    try:
+                        while True:
+                            chunk = os.read(rfd, 4096)
+                            if not chunk:
+                                break
+                            phase2_bytes.extend(chunk)
+                    finally:
+                        os.close(rfd)
+
+                t2 = threading.Thread(target=reader_phase2, daemon=True)
+                t2.start()
+                fifo.notify_camera_enabled_state(True)
+
+                deadline = time.monotonic() + 5.0
+                while len(processed) < 2 and time.monotonic() < deadline:
+                    time.sleep(0.05)
+
+                t2.join(timeout=2.0)
+                self.assertEqual(processed, [1, 2])
+                data2 = bytes(phase2_bytes)
+                self.assertLess(data2.index(b'1111'), data2.index(b'2222'))
+                stop_reader.set()
+            finally:
+                stop_reader.set()
+                fifo.Stop()
+                with open(state_path, 'r', encoding='utf-8') as f:
+                    st_final = json.load(f)
+                self.assertFalse(st_final['active'])
+                self.assertEqual(st_final['queued_clips'], 0)
+                self.assertFalse(st_final['paused_manual_off'])
+
+    def test_backlog_order_preserved_when_fifo_open_times_out(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            fifo_path = os.path.join(tmpdir, 'timeout.fifo')
+            loading_path = os.path.join(tmpdir, 'loading.ts')
+            clip1_path = os.path.join(tmpdir, 'c1.ts')
+            clip2_path = os.path.join(tmpdir, 'c2.ts')
+            os.mkfifo(fifo_path)
+            with open(loading_path, 'wb') as f:
+                f.write(b'[PRE]')
+            with open(clip1_path, 'wb') as f:
+                f.write(b'[C1]')
+            with open(clip2_path, 'wb') as f:
+                f.write(b'[C2]')
+
+            processed = []
+            start_count = {'n': 0}
+            stop_reader = threading.Event()
+            received = bytearray()
+            reader_thread = {}
+
+            def on_start():
+                start_count['n'] += 1
+                if start_count['n'] >= 2 and 't' not in reader_thread:
+                    def _r():
+                        rfd = os.open(fifo_path, os.O_RDONLY)
+                        try:
+                            while True:
+                                chunk = os.read(rfd, 4096)
+                                if not chunk:
+                                    break
+                                received.extend(chunk)
+                        finally:
+                            os.close(rfd)
+                    t = threading.Thread(target=_r, daemon=True)
+                    reader_thread['t'] = t
+                    t.start()
+
+            fifo = ClipsFifo(
+                fifo_path=fifo_path,
+                loading_clip_path=loading_path,
+                offline_clip_bytes_source=b'[CARD]',
+                delete_clips=False,
+                write_timestamps=False,
+                mark_segment_processed_func=lambda s: processed.append(s.segment_num),
+                on_demand=True,
+                on_stream_start=on_start,
+                on_stream_idle=lambda: stop_reader.set(),
+                is_reader_ready_func=lambda: True,
+                offline_bytes_provider=lambda: b'[CARD]',
+                preroll_seconds=0,
+                tail_seconds=0,
+                chunk_duration_seconds=0.1,
+                idle_poll_interval=0.05,
+                fifo_open_timeout_s=0.5,
+                idle_disconnect_grace_s=0.0,
+                idle_pre_disable_delay_s=0.0,
+            )
+
+            try:
+                fifo.AddClip(GenericSegment('r1', 1, 1000, 2000, 'u1'), clip1_path)
+                fifo.AddClip(GenericSegment('r1', 2, 2000, 3000, 'u2'), clip2_path)
+                deadline = time.monotonic() + 12.0
+                while len(processed) < 2 and time.monotonic() < deadline:
+                    time.sleep(0.1)
+                t_join = reader_thread.get('t')
+                if t_join:
+                    t_join.join(timeout=2.0)
+                self.assertEqual(processed, [1, 2])
+                self.assertGreaterEqual(start_count['n'], 2)
+                payload = bytes(received)
+                self.assertLess(payload.index(b'[C1]'), payload.index(b'[C2]'))
+            finally:
+                stop_reader.set()
+                fifo.Stop()
+                t = reader_thread.get('t')
+                if t:
+                    t.join(timeout=2.0)
+
+    def test_stop_exits_promptly_with_queued_clips(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            fifo_path = os.path.join(tmpdir, 'stop.fifo')
+            loading_path = os.path.join(tmpdir, 'loading.ts')
+            clip_path = os.path.join(tmpdir, 'c.ts')
+            os.mkfifo(fifo_path)
+            with open(loading_path, 'wb') as f:
+                f.write(b'[PRE]')
+            with open(clip_path, 'wb') as f:
+                f.write(b'[CLIP]')
+
+            fifo = ClipsFifo(
+                fifo_path=fifo_path,
+                loading_clip_path=loading_path,
+                offline_clip_bytes_source=b'[CARD]',
+                delete_clips=False,
+                write_timestamps=False,
+                on_demand=True,
+                on_stream_start=lambda: None,
+                on_stream_idle=lambda: None,
+                fifo_open_timeout_s=5.0,
+                idle_disconnect_grace_s=0.0,
+                idle_pre_disable_delay_s=0.0,
+            )
+            fifo.AddClip(GenericSegment('r1', 1, 1000, 2000, 'u1'), clip_path)
+            fifo.AddClip(GenericSegment('r1', 2, 2000, 3000, 'u2'), clip_path)
+            time.sleep(0.2)
+            t0 = time.monotonic()
+            fifo.Stop()
+            elapsed = time.monotonic() - t0
+            self.assertLess(elapsed, 4.0)
 
 
 class TestIdleConfigSchema(unittest.TestCase):

@@ -54,6 +54,9 @@ class ClipsFifo:
                idle_disconnect_grace_s: float = 25.0,
                idle_pre_disable_delay_s: float = 2.0,
                initial_idle_grace_s: float = 0.0,
+               manual_off_cooldown_s: float = 300.0,
+               state_file_path: str | None = None,
+               write_chunk_size: int = 65536,
               ):
     self.__fifo_path = fifo_path
     self.__loading_clip_path = loading_clip_path
@@ -76,12 +79,18 @@ class ClipsFifo:
     self.__idle_disconnect_grace_s = max(0.0, float(idle_disconnect_grace_s))
     self.__idle_pre_disable_delay_s = max(0.0, float(idle_pre_disable_delay_s))
     self.__initial_idle_grace_s = max(0.0, float(initial_idle_grace_s))
+    self.__manual_off_cooldown_s = max(0.0, float(manual_off_cooldown_s))
+    self.__state_file_path = state_file_path
+    self.__write_chunk_size = max(1024, int(write_chunk_size))
+    self.__last_state_tuple = None
     self.__manage_preroll = bool(self.__on_demand or self.__on_stream_start is not None)
     self.__cached_offline_bytes: bytes | None = None
     self.__cached_loading_bytes: bytes | None = None
 
     self.__run = True
     self.__idle_resync_event = threading.Event()
+    self.__external_disable_event = threading.Event()
+    self.__external_enable_event = threading.Event()
     self.__setup_fifo = queue.Queue(maxsize=10)
     self.__fifo = queue.Queue(maxsize=10)
     self.__callback_fifo = queue.Queue()
@@ -99,10 +108,70 @@ class ClipsFifo:
     """Ask the queue thread to re-apply idle Frigate disable when parked."""
     self.__idle_resync_event.set()
 
-  def AddClip(self, segment, clip_file: str, callback=None):
-    # Queue the file path immediately. Processing and reading happens in the background.
+  def notify_camera_enabled_state(self, enabled: bool) -> None:
+    """Notify streamer of a live Frigate camera enabled/state transition."""
+    if enabled:
+      self.__external_enable_event.set()
+      self.__external_disable_event.clear()
+    else:
+      self.__external_disable_event.set()
+      self.__external_enable_event.clear()
+
+  def _write_stream_state(self, stream_active: bool, queued_clips: int, paused_manual_off: bool) -> None:
+    if not self.__state_file_path:
+      return
+    state_tuple = (bool(stream_active), max(0, int(queued_clips)), bool(paused_manual_off))
+    if state_tuple == self.__last_state_tuple:
+      return
+    self.__last_state_tuple = state_tuple
+    try:
+      import json
+      state_dir = os.path.dirname(os.path.abspath(self.__state_file_path))
+      if state_dir:
+        os.makedirs(state_dir, exist_ok=True)
+      tmp_path = f"{self.__state_file_path}.tmp"
+      payload = {
+          'active': state_tuple[0],
+          'queued_clips': state_tuple[1],
+          'paused_manual_off': state_tuple[2],
+          'updated_at': time.time(),
+      }
+      with open(tmp_path, 'w', encoding='utf-8') as f:
+        json.dump(payload, f)
+      os.replace(tmp_path, self.__state_file_path)
+    except Exception:
+      pass
+
+  def _write_bytes_interruptible(self, fifo_fp, data: bytes) -> str:
+    view = memoryview(data)
+    total = len(view)
+    offset = 0
+    chunk = self.__write_chunk_size
+    while offset < total:
+      if not self.__run:
+        return 'stopped'
+      if self.__external_disable_event.is_set():
+        return 'external_off'
+      end = min(offset + chunk, total)
+      fifo_fp.write(view[offset:end])
+      offset = end
+    if not self.__run:
+      return 'stopped'
+    if self.__external_disable_event.is_set():
+      return 'external_off'
+    fifo_fp.flush()
+    return 'ok'
+
+  def AddClip(self, segment, clip_file: str, callback=None) -> bool:
+    # Queue the file path with shutdown-aware retry so large backlogs never raise queue.Full.
     logger.debug(f"Adding clip to setup queue: {clip_file}")
-    self.__setup_fifo.put((segment, clip_file, callback), timeout=120)
+    while self.__run:
+      try:
+        self.__setup_fifo.put((segment, clip_file, callback), timeout=1.0)
+        return True
+      except queue.Full:
+        continue
+    return False
 
   def __ProcessSetup(self):
     while self.__run:
@@ -247,9 +316,20 @@ class ClipsFifo:
     logger.info("Streaming wake pre-roll while waiting for RTSP reader...")
 
     while self.__run:
+      if self.__external_disable_event.is_set():
+        try:
+          fifo_fp.close()
+        except Exception:
+          pass
+        return None
       try:
-        fifo_fp.write(preroll_bytes)
-        fifo_fp.flush()
+        status = self._write_bytes_interruptible(fifo_fp, preroll_bytes)
+        if status != 'ok':
+          try:
+            fifo_fp.close()
+          except Exception:
+            pass
+          return None
       except BrokenPipeError:
         logger.warning(f"Broken pipe during pre-roll on {self.__fifo_path}.")
         try:
@@ -289,15 +369,61 @@ class ClipsFifo:
     fifo_fp = None
     stream_active = False
     idle_since = None
+    pending_item = None
+    manual_off_until = 0.0
     suppress_manual_until = (
         time.monotonic() + self.__initial_idle_grace_s
         if (self.__on_demand and self.__initial_idle_grace_s > 0.0)
         else 0.0
     )
 
+    def _close_fp(fp):
+      if fp is not None:
+        try:
+          fp.close()
+        except Exception:
+          pass
+      return None
+
+    def _sleep_interruptible(seconds: float, break_on_enable: bool = False):
+      deadline = time.monotonic() + max(0.0, float(seconds))
+      while self.__run and time.monotonic() < deadline:
+        if break_on_enable and self.__external_enable_event.is_set():
+          return
+        time.sleep(min(0.2, max(0.01, deadline - time.monotonic())))
+
+    def _queued_total(cur_pending) -> int:
+      return (1 if cur_pending is not None else 0) + self.__fifo.qsize() + self.__setup_fifo.qsize()
+
+    self._write_stream_state(False, 0, False)
+
     while self.__run:
-      # When queue is empty, handle tail flush, dormant on-demand idle, or legacy offline loop
-      if self.__fifo.empty():
+      if self.__external_enable_event.is_set():
+        self.__external_enable_event.clear()
+        self.__external_disable_event.clear()
+        if manual_off_until > 0.0:
+          logger.info("Camera manually enabled; resuming queued clips immediately.")
+        manual_off_until = 0.0
+
+      # When queue is empty (and no pending retry clip), handle tail flush, manual disable, idle resync, or dormant idle
+      if pending_item is None and self.__fifo.empty():
+        if self.__external_disable_event.is_set():
+          self.__external_disable_event.clear()
+          if stream_active:
+            fifo_fp = _close_fp(fifo_fp)
+            stream_active = False
+            idle_since = None
+            suppress_manual_until = time.monotonic() + self.__idle_disconnect_grace_s
+            logger.info("Camera manually disabled during idle tail; closed FIFO immediately.")
+            self._write_stream_state(False, _queued_total(pending_item), False)
+            continue
+          if fifo_fp is not None:
+            fifo_fp = _close_fp(fifo_fp)
+            suppress_manual_until = time.monotonic() + self.__idle_disconnect_grace_s
+            logger.info("Camera manually disabled while serving parked status card; closed FIFO immediately.")
+            self._write_stream_state(False, _queued_total(pending_item), False)
+            continue
+
         if stream_active:
           self.__idle_resync_event.clear()
           if not self.__setup_fifo.empty():
@@ -311,18 +437,25 @@ class ClipsFifo:
               fifo_fp = self._try_open_fifo_nonblocking()
             if fifo_fp is not None:
               try:
-                fifo_fp.write(self._get_offline_bytes())
-                fifo_fp.flush()
+                status = self._write_bytes_interruptible(fifo_fp, self._get_offline_bytes())
+                if status == 'external_off':
+                  self.__external_disable_event.clear()
+                  fifo_fp = _close_fp(fifo_fp)
+                  stream_active = False
+                  idle_since = None
+                  suppress_manual_until = time.monotonic() + self.__idle_disconnect_grace_s
+                  logger.info("Camera manually disabled during idle tail; closed FIFO immediately.")
+                  self._write_stream_state(False, _queued_total(pending_item), False)
+                  continue
+                if status == 'stopped':
+                  break
               except BrokenPipeError:
                 logger.warning(f"Broken pipe during tail flush on {self.__fifo_path}. Closing...")
-                try:
-                  fifo_fp.close()
-                except Exception:
-                  pass
-                fifo_fp = None
+                fifo_fp = _close_fp(fifo_fp)
               except Exception as e:
                 logger.error(f"Error writing tail frame: {e}")
-            time.sleep(min(0.5, self.__chunk_duration_seconds))
+            self._write_stream_state(True, _queued_total(pending_item), False)
+            _sleep_interruptible(min(0.5, self.__chunk_duration_seconds))
             continue
 
           # Tail flush finished: in on-demand mode close FIFO and pause briefly
@@ -331,12 +464,7 @@ class ClipsFifo:
           stream_active = False
           idle_since = None
           if self.__on_demand:
-            if fifo_fp is not None:
-              try:
-                fifo_fp.close()
-              except Exception:
-                pass
-              fifo_fp = None
+            fifo_fp = _close_fp(fifo_fp)
             suppress_manual_until = time.monotonic() + self.__idle_disconnect_grace_s
             logger.info(
                 f"Stream idle; closed FIFO before Frigate disable "
@@ -348,6 +476,7 @@ class ClipsFifo:
                 time.sleep(min(0.25, max(0.01, delay_deadline - time.monotonic())))
               if not self.__fifo.empty():
                 continue
+          self._write_stream_state(False, _queued_total(pending_item), False)
           if self.__on_stream_idle is not None:
             try:
               self.__on_stream_idle()
@@ -356,16 +485,12 @@ class ClipsFifo:
           continue
 
         # Not stream_active
+        self._write_stream_state(False, _queued_total(pending_item), False)
         if self.__idle_resync_event.is_set():
           self.__idle_resync_event.clear()
           logger.info("Applying Frigate idle resync (closing FIFO before disabling camera).")
           if self.__on_demand:
-            if fifo_fp is not None:
-              try:
-                fifo_fp.close()
-              except Exception:
-                pass
-              fifo_fp = None
+            fifo_fp = _close_fp(fifo_fp)
             suppress_manual_until = time.monotonic() + self.__idle_disconnect_grace_s
             if self.__idle_pre_disable_delay_s > 0.0 and self.__run:
               delay_deadline = time.monotonic() + self.__idle_pre_disable_delay_s
@@ -396,15 +521,18 @@ class ClipsFifo:
               continue
             logger.info("Manual RTSP reader detected while parked; serving status card.")
           try:
-            fifo_fp.write(self._get_offline_bytes())
-            fifo_fp.flush()
+            status = self._write_bytes_interruptible(fifo_fp, self._get_offline_bytes())
+            if status == 'external_off':
+              self.__external_disable_event.clear()
+              fifo_fp = _close_fp(fifo_fp)
+              suppress_manual_until = time.monotonic() + self.__idle_disconnect_grace_s
+              logger.info("Camera manually disabled while serving parked status card; closed FIFO immediately.")
+              continue
+            if status == 'stopped':
+              break
           except BrokenPipeError:
             logger.info("Manual RTSP reader disconnected; returning to dormant idle.")
-            try:
-              fifo_fp.close()
-            except Exception:
-              pass
-            fifo_fp = None
+            fifo_fp = _close_fp(fifo_fp)
             time.sleep(self.__idle_poll_interval)
             continue
           except Exception as e:
@@ -430,8 +558,7 @@ class ClipsFifo:
           fifo_fp.flush()
         except BrokenPipeError:
           logger.warning(f"Broken pipe while writing offline clip to {self.__fifo_path}. Reopening...")
-          fifo_fp.close()
-          fifo_fp = None
+          fifo_fp = _close_fp(fifo_fp)
           continue
         except Exception as e:
           logger.error(f"Error processing offline clip: {e}")
@@ -439,79 +566,112 @@ class ClipsFifo:
         time.sleep(min(1.0, self.__chunk_duration_seconds))
         continue
 
-      # Real clip is waiting in self.__fifo
+      # Real clip is waiting (either pending retry or newly queued in self.__fifo)
       idle_since = None
       suppress_manual_until = 0.0
       self.__idle_resync_event.clear()
-      try:
-        segment, clip_file, clip_bytes, callback = self.__fifo.get(timeout=1)
-      except queue.Empty:
+
+      if time.monotonic() < manual_off_until:
+        self.__external_disable_event.clear()
+        if fifo_fp is not None:
+          fifo_fp = _close_fp(fifo_fp)
+        stream_active = False
+        self._write_stream_state(False, _queued_total(pending_item), True)
+        _sleep_interruptible(min(1.0, self.__idle_poll_interval), break_on_enable=True)
         continue
 
+      if pending_item is None:
+        try:
+          pending_item = self.__fifo.get(timeout=1)
+          self.__fifo.task_done()
+        except queue.Empty:
+          continue
+
+      segment, clip_file, clip_bytes, callback = pending_item
+
       if self.__manage_preroll and not stream_active:
+        self.__external_disable_event.clear()
         if self.__on_stream_start is not None:
           try:
             self.__on_stream_start()
           except Exception as e:
             logger.error(f"Error in on_stream_start callback: {e}")
-        stream_active = True
         if fifo_fp is None:
           fifo_fp = self._wait_open_fifo_for_stream() if self.__on_demand else open(self.__fifo_path, "wb")
         if fifo_fp is not None:
           fifo_fp = self._run_preroll(fifo_fp)
+        if fifo_fp is None:
+          if self.__external_disable_event.is_set():
+            self.__external_disable_event.clear()
+            suppress_manual_until = time.monotonic() + self.__idle_disconnect_grace_s
+            manual_off_until = time.monotonic() + self.__manual_off_cooldown_s
+            logger.info("Camera manually disabled during wake pre-roll; paused clip resume.")
+            self._write_stream_state(False, _queued_total(pending_item), True)
+            continue
+          self._write_stream_state(False, _queued_total(pending_item), False)
+          _sleep_interruptible(5.0, break_on_enable=True)
+          continue
+        stream_active = True
       elif fifo_fp is None:
         try:
           fifo_fp = self._wait_open_fifo_for_stream() if self.__on_demand else open(self.__fifo_path, "wb")
         except Exception as e:
           logger.error(f"Error opening FIFO {self.__fifo_path}: {e}")
           fifo_fp = None
+        if fifo_fp is None:
+          stream_active = False
+          self._write_stream_state(False, _queued_total(pending_item), False)
+          _sleep_interruptible(2.0, break_on_enable=True)
+          continue
 
-      if fifo_fp is None:
-        self.__fifo.put((segment, clip_file, clip_bytes, callback))
-        self.__fifo.task_done()
-        time.sleep(1)
-        continue
-
+      self._write_stream_state(True, _queued_total(pending_item), False)
       if clip_file is not None:
         logger.info(f"Streaming clip: {path.basename(clip_file)}")
 
       try:
-          fifo_fp.write(clip_bytes)
-          fifo_fp.flush()
+        status = self._write_bytes_interruptible(fifo_fp, clip_bytes)
+        if status == 'external_off':
+          self.__external_disable_event.clear()
+          fifo_fp = _close_fp(fifo_fp)
+          stream_active = False
+          suppress_manual_until = time.monotonic() + self.__idle_disconnect_grace_s
+          manual_off_until = time.monotonic() + self.__manual_off_cooldown_s
+          logger.info("Camera manually disabled mid-clip; closed FIFO immediately and paused clip resume.")
+          self._write_stream_state(False, _queued_total(pending_item), True)
+          continue
+        if status == 'stopped':
+          break
       except BrokenPipeError:
-          logger.warning(f"Broken pipe while writing to {self.__fifo_path}. Reopening...")
-          fifo_fp.close()
-          fifo_fp = None
-          # Re-put the current item back
-          self.__fifo.put((segment, clip_file, clip_bytes, callback))
-          self.__fifo.task_done()
-          time.sleep(1)
+        fifo_fp = _close_fp(fifo_fp)
+        stream_active = False
+        if self.__external_disable_event.is_set():
+          self.__external_disable_event.clear()
+          suppress_manual_until = time.monotonic() + self.__idle_disconnect_grace_s
+          manual_off_until = time.monotonic() + self.__manual_off_cooldown_s
+          logger.info("Camera manually disabled mid-clip (pipe closed); paused clip resume.")
+          self._write_stream_state(False, _queued_total(pending_item), True)
           continue
+        logger.warning(f"Broken pipe while writing to {self.__fifo_path}. Reopening...")
+        self._write_stream_state(False, _queued_total(pending_item), False)
+        _sleep_interruptible(2.0, break_on_enable=True)
+        continue
       except Exception as e:
-          logger.error(f"Error writing clip bytes to FIFO: {e}")
-          time.sleep(1)
-          self.__fifo.task_done()
-          continue
+        logger.error(f"Error writing clip bytes to FIFO: {e}")
+        _sleep_interruptible(1.0)
+        continue
 
       if clip_file is not None:
         logger.debug(f"Finished streaming: {path.basename(clip_file)}")
       self.__callback_fifo.put((segment, clip_file, callback))
-      self.__fifo.task_done()
+      pending_item = None
+      self._write_stream_state(True, _queued_total(pending_item), False)
 
     # Cleanup on exit
-    if fifo_fp:
-        try:
-          fifo_fp.close()
-        except Exception:
-          pass
+    _close_fp(fifo_fp)
+    self._write_stream_state(False, 0, False)
 
   def __ProcessCallback(self):
-    while self.__run:
-      try:
-        segment, clip_file, callback = self.__callback_fifo.get(timeout=1)
-      except queue.Empty:
-        continue
-
+    def _handle_done(segment, clip_file, callback):
       if callback is not None:
         try:
           callback()
@@ -524,9 +684,7 @@ class ClipsFifo:
         except Exception as e:
           logger.error(f"Error marking segment processed for {segment}: {e}")
 
-      # Clean up clip files if delete_clips is True
       if self.__delete_clips and clip_file is not None:
-        # Don't delete loading/offline clips if they are file paths
         if clip_file != self.__loading_clip_path and clip_file != self.__offline_clip_bytes_source:
           try:
             if os.path.exists(clip_file):
@@ -534,6 +692,22 @@ class ClipsFifo:
               logger.debug(f"Deleted clip file: {clip_file}")
           except OSError as e:
             logger.error(f"Error deleting clip file {clip_file}: {e}")
+
+    while self.__run:
+      try:
+        segment, clip_file, callback = self.__callback_fifo.get(timeout=0.5)
+      except queue.Empty:
+        continue
+      _handle_done(segment, clip_file, callback)
+      self.__callback_fifo.task_done()
+
+    # Drain any already-finished clips quickly on shutdown so SQLite stays accurate.
+    while True:
+      try:
+        segment, clip_file, callback = self.__callback_fifo.get_nowait()
+      except queue.Empty:
+        break
+      _handle_done(segment, clip_file, callback)
       self.__callback_fifo.task_done()
 
   def __Watchdog(self):
@@ -552,16 +726,13 @@ class ClipsFifo:
 
   def Stop(self):
     self.__run = False
-    # Signal threads to stop and join them
+    # Signal threads to stop and join without deadlocking on queued items (e.g. SIGTERM/hibernation).
     logger.info("Stopping ClipsFifo threads...")
-    self.__setup_fifo.join() # Wait for all items to be processed
-    self.__fifo.join()
-    self.__callback_fifo.join()
-    
     self.__t0.join(timeout=5)
     self.__t1.join(timeout=5)
     self.__t2.join(timeout=5)
     self.__watchdog.join(timeout=5)
+    self._write_stream_state(False, 0, False)
 
     if self.__t0.is_alive():
         logger.warning("FifoSetupThread did not terminate cleanly.")

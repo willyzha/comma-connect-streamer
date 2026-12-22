@@ -9,6 +9,7 @@ import urllib.request
 from os import path
 import pathlib
 import os
+import signal
 import time
 import subprocess
 import threading
@@ -511,6 +512,18 @@ def DownloadSegment(segment):
 
 def main():
   db = None
+  shutdown_event = threading.Event()
+
+  def _handle_shutdown(signum, _frame):
+    logger.info(f"Received signal {signum}; initiating clean shutdown...")
+    shutdown_event.set()
+
+  for _sig in (signal.SIGTERM, signal.SIGINT):
+    try:
+      signal.signal(_sig, _handle_shutdown)
+    except (ValueError, OSError):
+      pass
+
   try:
     logger.info(
         f"Starting comma_download.py (API: {API_BASE_URL}, upscale={UPSCALE_VIDEO}, "
@@ -521,6 +534,17 @@ def main():
     db = CommaDatabase()
     db.create()
     db.cleanup_unprocessed()
+    if os.path.isdir(DOWNLOAD_PATH):
+      removed_orphans = 0
+      for entry in os.listdir(DOWNLOAD_PATH):
+        if entry.endswith('.ts'):
+          try:
+            os.remove(os.path.join(DOWNLOAD_PATH, entry))
+            removed_orphans += 1
+          except OSError:
+            pass
+      if removed_orphans:
+        logger.info(f"Removed {removed_orphans} orphaned clip file(s) from {DOWNLOAD_PATH} on startup.")
     asset_cache_dir = '/dev/shm/dashcam' if os.path.isdir('/dev/shm') else tempfile.gettempdir()
     active_loading_path = prepare_upscaled_asset(LOADING_PATH, os.path.join(asset_cache_dir, 'loading_2x.ts'))
     offline_dst = 'offline_2x_2s.ts' if UPSCALE_VIDEO else 'offline_2s.ts'
@@ -568,22 +592,28 @@ def main():
         preroll_seconds=FRIGATE_PREROLL_SECONDS,
         tail_seconds=FRIGATE_TAIL_SECONDS,
         initial_idle_grace_s=20.0 if on_demand_mode else 0.0,
+        state_file_path=os.path.join(asset_cache_dir, 'stream_state.json'),
     )
     if IDLE_STREAM_MODE != 'always_on':
-      frigate_ctrl.start_availability_watcher(fifo.request_idle_resync)
+      frigate_ctrl.start_availability_watcher(
+          fifo.request_idle_resync,
+          on_camera_enabled_change=fifo.notify_camera_enabled_state,
+      )
 
     end_time = datetime.now(UTC) - END_TIMEDELTA
     start_time = end_time - TIME_RANGE
     latest_segment_time = datetime.now(UTC)
     sleep_s = 30
 
-    while fifo.Alive():
+    while fifo.Alive() and not shutdown_event.is_set():
       try:
         get_segment_time = datetime.now(UTC)
         new_segments = GetSegments(start_time, end_time, db_instance=db)
         
         # Process segments in order
         for segment in new_segments:
+          if shutdown_event.is_set():
+            break
           # Check again just in case a race condition or crash happened
           if db.segment_exists(segment):
             continue
@@ -594,7 +624,13 @@ def main():
               logger.warning(f"Skipping segment {segment.unique_name()} due to download failure.")
               continue
               
-          fifo.AddClip(segment, clip, None)
+          if not fifo.AddClip(segment, clip, None):
+            try:
+              if os.path.exists(clip):
+                os.remove(clip)
+            except OSError:
+              pass
+            break
           db.add_segment(segment)
           
           if datetime.now(UTC) - get_segment_time > timedelta(minutes=45):
@@ -613,7 +649,7 @@ def main():
         # traceback.print_exc() # Keep logging but don't exit
         sleep_s = 30 # Default sleep on error
         
-      time.sleep(sleep_s)
+      shutdown_event.wait(sleep_s)
       end_time = datetime.now(UTC) - END_TIMEDELTA
       start_time = end_time - TIME_RANGE
 
