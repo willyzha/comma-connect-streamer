@@ -51,7 +51,9 @@ class ClipsFifo:
                chunk_duration_seconds: float = 2.0,
                fifo_open_timeout_s: float = 15.0,
                idle_poll_interval: float = 1.0,
-               idle_disconnect_grace_s: float = 18.0,
+               idle_disconnect_grace_s: float = 25.0,
+               idle_pre_disable_delay_s: float = 2.0,
+               initial_idle_grace_s: float = 0.0,
               ):
     self.__fifo_path = fifo_path
     self.__loading_clip_path = loading_clip_path
@@ -72,6 +74,8 @@ class ClipsFifo:
     self.__fifo_open_timeout_s = max(0.5, float(fifo_open_timeout_s))
     self.__idle_poll_interval = max(0.05, float(idle_poll_interval))
     self.__idle_disconnect_grace_s = max(0.0, float(idle_disconnect_grace_s))
+    self.__idle_pre_disable_delay_s = max(0.0, float(idle_pre_disable_delay_s))
+    self.__initial_idle_grace_s = max(0.0, float(initial_idle_grace_s))
     self.__manage_preroll = bool(self.__on_demand or self.__on_stream_start is not None)
     self.__cached_offline_bytes: bytes | None = None
     self.__cached_loading_bytes: bytes | None = None
@@ -280,7 +284,11 @@ class ClipsFifo:
     fifo_fp = None
     stream_active = False
     idle_since = None
-    suppress_manual_until = 0.0
+    suppress_manual_until = (
+        time.monotonic() + self.__initial_idle_grace_s
+        if (self.__on_demand and self.__initial_idle_grace_s > 0.0)
+        else 0.0
+    )
 
     while self.__run:
       # When queue is empty, handle tail flush, dormant on-demand idle, or legacy offline loop
@@ -311,27 +319,34 @@ class ClipsFifo:
             time.sleep(min(0.5, self.__chunk_duration_seconds))
             continue
 
-          # Tail flush finished: mark stream idle and notify Frigate
+          # Tail flush finished: in on-demand mode close FIFO and pause briefly
+          # BEFORE sending enabled=OFF so Frigate's stop_ffmpeg().communicate() cannot
+          # buffer gigabytes of live rawvideo frames and trigger cgroup OOM-kill.
+          stream_active = False
+          idle_since = None
+          if self.__on_demand:
+            if fifo_fp is not None:
+              try:
+                fifo_fp.close()
+              except Exception:
+                pass
+              fifo_fp = None
+            suppress_manual_until = time.monotonic() + self.__idle_disconnect_grace_s
+            logger.info(
+                f"Stream idle; closed FIFO before Frigate disable "
+                f"(grace={self.__idle_disconnect_grace_s:.0f}s)."
+            )
+            if self.__idle_pre_disable_delay_s > 0.0 and self.__run:
+              delay_deadline = time.monotonic() + self.__idle_pre_disable_delay_s
+              while self.__run and self.__fifo.empty() and time.monotonic() < delay_deadline:
+                time.sleep(min(0.25, max(0.01, delay_deadline - time.monotonic())))
+              if not self.__fifo.empty():
+                continue
           if self.__on_stream_idle is not None:
             try:
               self.__on_stream_idle()
             except Exception as e:
               logger.error(f"Error in on_stream_idle callback: {e}")
-          stream_active = False
-          idle_since = None
-          if self.__on_demand and fifo_fp is not None:
-            try:
-              fifo_fp.close()
-            except Exception:
-              pass
-            fifo_fp = None
-            suppress_manual_until = time.monotonic() + self.__idle_disconnect_grace_s
-            logger.info(
-                f"Stream idle; closed FIFO (on-demand dormant mode, "
-                f"manual reader grace={self.__idle_disconnect_grace_s:.0f}s)."
-            )
-          elif self.__on_demand:
-            suppress_manual_until = time.monotonic() + self.__idle_disconnect_grace_s
           continue
 
         # Not stream_active

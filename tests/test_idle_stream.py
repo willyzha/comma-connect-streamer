@@ -269,6 +269,7 @@ class TestOnDemandClipsFifo(unittest.TestCase):
                 idle_poll_interval=0.1,
                 fifo_open_timeout_s=5.0,
                 idle_disconnect_grace_s=0.0,
+                idle_pre_disable_delay_s=0.0,
             )
 
             try:
@@ -330,6 +331,7 @@ class TestOnDemandClipsFifo(unittest.TestCase):
                 idle_poll_interval=0.05,
                 fifo_open_timeout_s=5.0,
                 idle_disconnect_grace_s=0.5,
+                idle_pre_disable_delay_s=0.0,
             )
 
             try:
@@ -377,6 +379,94 @@ class TestOnDemandClipsFifo(unittest.TestCase):
                     os.close(rfd2)
             finally:
                 stop_reader.set()
+                fifo.Stop()
+
+    def test_on_demand_closes_fifo_before_idle_callback_and_initial_grace(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            fifo_path = os.path.join(tmpdir, 'order.fifo')
+            loading_path = os.path.join(tmpdir, 'loading.ts')
+            clip_path = os.path.join(tmpdir, 'clip.ts')
+            os.mkfifo(fifo_path)
+            with open(loading_path, 'wb') as f:
+                f.write(b'[PRE]')
+            with open(clip_path, 'wb') as f:
+                f.write(b'[CLIP]')
+
+            timeline = []
+            reader_eof = threading.Event()
+
+            def on_idle():
+                timeline.append(('idle_cb', reader_eof.is_set(), time.monotonic()))
+
+            fifo = ClipsFifo(
+                fifo_path=fifo_path,
+                loading_clip_path=loading_path,
+                offline_clip_bytes_source=b'[CARD]',
+                delete_clips=False,
+                write_timestamps=False,
+                on_demand=True,
+                on_stream_start=lambda: None,
+                on_stream_idle=on_idle,
+                is_reader_ready_func=lambda: True,
+                offline_bytes_provider=lambda: b'[CARD]',
+                preroll_seconds=0,
+                tail_seconds=0,
+                chunk_duration_seconds=0.1,
+                idle_poll_interval=0.05,
+                fifo_open_timeout_s=5.0,
+                idle_disconnect_grace_s=0.0,
+                idle_pre_disable_delay_s=0.3,
+                initial_idle_grace_s=0.4,
+            )
+
+            try:
+                # Startup initial_idle_grace_s suppresses manual reader
+                rfd_init = os.open(fifo_path, os.O_RDONLY | os.O_NONBLOCK)
+                try:
+                    time.sleep(0.2)
+                    try:
+                        startup_data = os.read(rfd_init, 4096)
+                    except BlockingIOError:
+                        startup_data = b''
+                    self.assertEqual(startup_data, b'')
+                finally:
+                    os.close(rfd_init)
+
+                # Wait past initial grace, stream a clip, confirm reader hits EOF BEFORE on_idle
+                time.sleep(0.3)
+
+                def read_until_eof():
+                    rfd = os.open(fifo_path, os.O_RDONLY)
+                    try:
+                        while True:
+                            chunk = os.read(rfd, 4096)
+                            if not chunk:
+                                break
+                        reader_eof.set()
+                        timeline.append(('eof', True, time.monotonic()))
+                    finally:
+                        os.close(rfd)
+
+                rt = threading.Thread(target=read_until_eof, daemon=True)
+                rt.start()
+
+                seg = GenericSegment('r1', 0, 1700000000000, 1700000060000, 'http://example/0')
+                fifo.AddClip(seg, clip_path)
+
+                self.assertTrue(reader_eof.wait(timeout=5.0))
+                rt.join(timeout=2.0)
+
+                deadline = time.monotonic() + 3.0
+                while not any(e[0] == 'idle_cb' for e in timeline) and time.monotonic() < deadline:
+                    time.sleep(0.05)
+
+                idle_events = [e for e in timeline if e[0] == 'idle_cb']
+                eof_events = [e for e in timeline if e[0] == 'eof']
+                self.assertEqual(len(idle_events), 1)
+                self.assertEqual(len(eof_events), 1)
+                self.assertTrue(idle_events[0][1])
+                self.assertGreaterEqual(idle_events[0][2] - eof_events[0][2], 0.25)
+            finally:
                 fifo.Stop()
 
 

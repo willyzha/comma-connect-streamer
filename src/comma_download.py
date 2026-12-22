@@ -567,6 +567,7 @@ def main():
         offline_bytes_provider=status_card.get_bytes,
         preroll_seconds=FRIGATE_PREROLL_SECONDS,
         tail_seconds=FRIGATE_TAIL_SECONDS,
+        initial_idle_grace_s=20.0 if on_demand_mode else 0.0,
     )
 
     end_time = datetime.now(UTC) - END_TIMEDELTA
