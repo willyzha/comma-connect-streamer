@@ -51,6 +51,7 @@ class ClipsFifo:
                chunk_duration_seconds: float = 2.0,
                fifo_open_timeout_s: float = 15.0,
                idle_poll_interval: float = 1.0,
+               idle_disconnect_grace_s: float = 18.0,
               ):
     self.__fifo_path = fifo_path
     self.__loading_clip_path = loading_clip_path
@@ -70,6 +71,7 @@ class ClipsFifo:
     self.__chunk_duration_seconds = max(0.1, float(chunk_duration_seconds))
     self.__fifo_open_timeout_s = max(0.5, float(fifo_open_timeout_s))
     self.__idle_poll_interval = max(0.05, float(idle_poll_interval))
+    self.__idle_disconnect_grace_s = max(0.0, float(idle_disconnect_grace_s))
     self.__manage_preroll = bool(self.__on_demand or self.__on_stream_start is not None)
     self.__cached_offline_bytes: bytes | None = None
     self.__cached_loading_bytes: bytes | None = None
@@ -278,6 +280,7 @@ class ClipsFifo:
     fifo_fp = None
     stream_active = False
     idle_since = None
+    suppress_manual_until = 0.0
 
     while self.__run:
       # When queue is empty, handle tail flush, dormant on-demand idle, or legacy offline loop
@@ -322,12 +325,21 @@ class ClipsFifo:
             except Exception:
               pass
             fifo_fp = None
-            logger.info("Stream idle; closed FIFO (on-demand dormant mode).")
+            suppress_manual_until = time.monotonic() + self.__idle_disconnect_grace_s
+            logger.info(
+                f"Stream idle; closed FIFO (on-demand dormant mode, "
+                f"manual reader grace={self.__idle_disconnect_grace_s:.0f}s)."
+            )
+          elif self.__on_demand:
+            suppress_manual_until = time.monotonic() + self.__idle_disconnect_grace_s
           continue
 
         # Not stream_active
         if self.__on_demand:
           if fifo_fp is None:
+            if time.monotonic() < suppress_manual_until:
+              time.sleep(self.__idle_poll_interval)
+              continue
             try:
               fifo_fp = self._try_open_fifo_nonblocking()
             except Exception as e:
@@ -384,6 +396,7 @@ class ClipsFifo:
 
       # Real clip is waiting in self.__fifo
       idle_since = None
+      suppress_manual_until = 0.0
       try:
         segment, clip_file, clip_bytes, callback = self.__fifo.get(timeout=1)
       except queue.Empty:

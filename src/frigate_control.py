@@ -57,7 +57,13 @@ class FrigateController:
     def _topic(self, setting: str) -> str:
         return f"{self.topic_prefix}/{self.camera_name}/{setting}/set"
 
-    def _publish(self, messages: list[tuple[str, str]]) -> bool:
+    def _publish(
+        self,
+        messages: list[tuple[str, str]],
+        max_attempts: int = 3,
+        retry_delay: float = 2.0,
+        sleep_fn=time.sleep,
+    ) -> bool:
         if not messages:
             return True
         client = self._client_factory()
@@ -65,65 +71,115 @@ class FrigateController:
             logger.warning("paho-mqtt is unavailable; cannot publish Frigate MQTT commands.")
             return False
 
-        loop_started = False
-        try:
-            if self.mqtt_user and self.mqtt_password:
-                client.username_pw_set(self.mqtt_user, self.mqtt_password)
-            client.connect(self.mqtt_host, self.mqtt_port, 15)
-            client.loop_start()
-            loop_started = True
-            for topic, payload in messages:
-                info = client.publish(topic, payload, qos=1, retain=False)
-                if hasattr(info, 'wait_for_publish'):
-                    info.wait_for_publish(timeout=3.0)
-            logger.info(
-                "Published Frigate MQTT command(s): %s",
-                ", ".join(f"{t}={p}" for t, p in messages),
-            )
-            return True
-        except Exception as e:
-            logger.warning(
-                "Failed to publish Frigate MQTT command(s) to %s:%s: %s",
-                self.mqtt_host,
-                self.mqtt_port,
-                e,
-            )
-            return False
-        finally:
-            if loop_started:
+        attempts = max(1, int(max_attempts))
+        delay = max(0.0, float(retry_delay))
+        for attempt in range(1, attempts + 1):
+            loop_started = False
+            try:
+                if self.mqtt_user and self.mqtt_password:
+                    client.username_pw_set(self.mqtt_user, self.mqtt_password)
+                client.connect(self.mqtt_host, self.mqtt_port, 15)
+                client.loop_start()
+                loop_started = True
+                for topic, payload in messages:
+                    info = client.publish(topic, payload, qos=1, retain=False)
+                    if hasattr(info, 'wait_for_publish'):
+                        info.wait_for_publish(timeout=3.0)
+                logger.info(
+                    "Published Frigate MQTT command(s): %s",
+                    ", ".join(f"{t}={p}" for t, p in messages),
+                )
+                return True
+            except Exception as e:
+                if attempt < attempts:
+                    logger.warning(
+                        "Failed to publish Frigate MQTT command(s) to %s:%s (attempt %d/%d): %s. Retrying in %.1fs...",
+                        self.mqtt_host,
+                        self.mqtt_port,
+                        attempt,
+                        attempts,
+                        e,
+                        delay,
+                    )
+                else:
+                    logger.warning(
+                        "Failed to publish Frigate MQTT command(s) to %s:%s (attempt %d/%d): %s",
+                        self.mqtt_host,
+                        self.mqtt_port,
+                        attempt,
+                        attempts,
+                        e,
+                    )
+            finally:
+                if loop_started:
+                    try:
+                        client.loop_stop()
+                    except Exception:
+                        pass
                 try:
-                    client.loop_stop()
+                    client.disconnect()
                 except Exception:
                     pass
-            try:
-                client.disconnect()
-            except Exception:
-                pass
 
-    def activate_for_stream(self) -> bool:
+            if attempt < attempts:
+                sleep_fn(delay)
+                delay = min(delay * 2.0, 30.0)
+        return False
+
+    def activate_for_stream(
+        self,
+        max_attempts: int = 3,
+        retry_delay: float = 2.0,
+        sleep_fn=time.sleep,
+    ) -> bool:
         if self.mode == 'frigate_auto_disable':
-            return self._publish([
-                (self._topic('enabled'), 'ON'),
-                (self._topic('recordings'), 'ON'),
-                (self._topic('detect'), 'ON'),
-            ])
+            return self._publish(
+                [
+                    (self._topic('enabled'), 'ON'),
+                    (self._topic('recordings'), 'ON'),
+                    (self._topic('detect'), 'ON'),
+                ],
+                max_attempts=max_attempts,
+                retry_delay=retry_delay,
+                sleep_fn=sleep_fn,
+            )
         if self.mode == 'frigate_record_pause':
-            return self._publish([
-                (self._topic('recordings'), 'ON'),
-                (self._topic('detect'), 'ON'),
-            ])
+            return self._publish(
+                [
+                    (self._topic('recordings'), 'ON'),
+                    (self._topic('detect'), 'ON'),
+                ],
+                max_attempts=max_attempts,
+                retry_delay=retry_delay,
+                sleep_fn=sleep_fn,
+            )
         return True
 
-    def deactivate_after_stream(self) -> bool:
+    def deactivate_after_stream(
+        self,
+        max_attempts: int = 3,
+        retry_delay: float = 2.0,
+        sleep_fn=time.sleep,
+    ) -> bool:
         if self.mode == 'frigate_auto_disable':
-            return self._publish([
-                (self._topic('enabled'), 'OFF'),
-            ])
+            return self._publish(
+                [
+                    (self._topic('enabled'), 'OFF'),
+                ],
+                max_attempts=max_attempts,
+                retry_delay=retry_delay,
+                sleep_fn=sleep_fn,
+            )
         if self.mode == 'frigate_record_pause':
-            return self._publish([
-                (self._topic('recordings'), 'OFF'),
-                (self._topic('detect'), 'OFF'),
-            ])
+            return self._publish(
+                [
+                    (self._topic('recordings'), 'OFF'),
+                    (self._topic('detect'), 'OFF'),
+                ],
+                max_attempts=max_attempts,
+                retry_delay=retry_delay,
+                sleep_fn=sleep_fn,
+            )
         return True
 
     def is_reader_ready(self) -> bool:

@@ -548,7 +548,7 @@ def main():
         camera_name=FRIGATE_CAMERA_NAME,
     )
     if IDLE_STREAM_MODE in ('frigate_auto_disable', 'frigate_record_pause'):
-      frigate_ctrl.deactivate_after_stream()
+      frigate_ctrl.deactivate_after_stream(max_attempts=12, retry_delay=5.0)
 
     on_demand_mode = (IDLE_STREAM_MODE == 'frigate_auto_disable')
     fifo = ClipsFifo(

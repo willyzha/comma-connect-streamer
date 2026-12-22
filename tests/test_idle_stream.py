@@ -111,6 +111,31 @@ class TestFrigateController(unittest.TestCase):
         ctrl_down, _ = self._make_controller('frigate_auto_disable', urlopen_fn=fail_urlopen)
         self.assertFalse(ctrl_down.wait_for_reader(timeout_s=0.05, poll_interval=0.01))
 
+    def test_publish_retries_with_backoff(self):
+        fake_client = MagicMock()
+        fake_info = MagicMock()
+        fake_client.connect.side_effect = [
+            OSError(101, 'Network is unreachable'),
+            OSError(111, 'Connection refused'),
+            None,
+        ]
+        fake_client.publish.return_value = fake_info
+        sleeps = []
+
+        ctrl = FrigateController(
+            mode='frigate_auto_disable',
+            mqtt_host='192.168.1.9',
+            mqtt_port=1883,
+            topic_prefix='frigate',
+            camera_name='comma_dashcam',
+            client_factory=lambda: fake_client,
+        )
+        ok = ctrl.deactivate_after_stream(max_attempts=4, retry_delay=5.0, sleep_fn=sleeps.append)
+        self.assertTrue(ok)
+        self.assertEqual(sleeps, [5.0, 10.0])
+        self.assertEqual(fake_client.connect.call_count, 3)
+        fake_client.publish.assert_called_once_with('frigate/comma_dashcam/enabled/set', 'OFF', qos=1, retain=False)
+
 
 class TestStatusCardRenderer(unittest.TestCase):
     def test_format_status_text_fields(self):
@@ -243,6 +268,7 @@ class TestOnDemandClipsFifo(unittest.TestCase):
                 chunk_duration_seconds=0.1,
                 idle_poll_interval=0.1,
                 fifo_open_timeout_s=5.0,
+                idle_disconnect_grace_s=0.0,
             )
 
             try:
@@ -271,6 +297,87 @@ class TestOnDemandClipsFifo(unittest.TestCase):
                 rt = reader_thread_holder.get('t')
                 if rt:
                     rt.join(timeout=2)
+
+    def test_on_demand_suppresses_manual_reader_during_idle_grace(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            fifo_path = os.path.join(tmpdir, 'grace.fifo')
+            loading_path = os.path.join(tmpdir, 'loading.ts')
+            clip_path = os.path.join(tmpdir, 'clip.ts')
+            os.mkfifo(fifo_path)
+            with open(loading_path, 'wb') as f:
+                f.write(b'[PRE]')
+            with open(clip_path, 'wb') as f:
+                f.write(b'[CLIP]')
+
+            idle_event = threading.Event()
+            stop_reader = threading.Event()
+            grace_received = bytearray()
+
+            fifo = ClipsFifo(
+                fifo_path=fifo_path,
+                loading_clip_path=loading_path,
+                offline_clip_bytes_source=b'[CARD]',
+                delete_clips=False,
+                write_timestamps=False,
+                on_demand=True,
+                on_stream_start=lambda: None,
+                on_stream_idle=idle_event.set,
+                is_reader_ready_func=lambda: True,
+                offline_bytes_provider=lambda: b'[CARD]',
+                preroll_seconds=0,
+                tail_seconds=0,
+                chunk_duration_seconds=0.1,
+                idle_poll_interval=0.05,
+                fifo_open_timeout_s=5.0,
+                idle_disconnect_grace_s=0.5,
+            )
+
+            try:
+                # Drain the clip on a background reader until FIFO closes on idle
+                def drain_clip():
+                    rfd = os.open(fifo_path, os.O_RDONLY)
+                    try:
+                        while not stop_reader.is_set():
+                            chunk = os.read(rfd, 4096)
+                            if not chunk:
+                                break
+                    finally:
+                        os.close(rfd)
+
+                t1 = threading.Thread(target=drain_clip, daemon=True)
+                t1.start()
+
+                seg = GenericSegment('r1', 0, 1700000000000, 1700000060000, 'http://example/0')
+                fifo.AddClip(seg, clip_path)
+                self.assertTrue(idle_event.wait(timeout=5.0))
+                t1.join(timeout=2.0)
+
+                # Re-open immediately as a simulated go2rtc reconnect during grace period
+                rfd2 = os.open(fifo_path, os.O_RDONLY | os.O_NONBLOCK)
+                try:
+                    # Wait briefly within grace window: writer MUST stay dormant
+                    time.sleep(0.25)
+                    try:
+                        data_during = os.read(rfd2, 4096)
+                    except BlockingIOError:
+                        data_during = b''
+                    self.assertEqual(data_during, b'')
+
+                    # After grace window expires, manual reader receives status card
+                    deadline = time.monotonic() + 2.0
+                    while time.monotonic() < deadline and b'[CARD]' not in bytes(grace_received):
+                        try:
+                            chunk = os.read(rfd2, 4096)
+                            if chunk:
+                                grace_received.extend(chunk)
+                        except BlockingIOError:
+                            time.sleep(0.05)
+                    self.assertIn(b'[CARD]', bytes(grace_received))
+                finally:
+                    os.close(rfd2)
+            finally:
+                stop_reader.set()
+                fifo.Stop()
 
 
 class TestIdleConfigSchema(unittest.TestCase):
