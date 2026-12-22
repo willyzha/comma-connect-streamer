@@ -12,5 +12,5 @@ trap cleanup INT TERM EXIT
 
 ffmpeg -loglevel error -fflags +discardcorrupt -i "$FIFO_PATH" \
   -c:v copy -bsf:v 'setts=dts=N/(20*TB):pts=N/(20*TB)' -f mpegts - \
-  | ffmpeg -loglevel error -re -i - -c:v copy -f mpegts 'udp://238.0.0.1:1234?pkt_size=1316' &
+  | ffmpeg -loglevel error -re -i - -c:v copy -f rtsp -rtsp_transport tcp 'rtsp://127.0.0.1:8554/comma_dashcam' &
 wait $!

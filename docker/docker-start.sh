@@ -48,9 +48,9 @@ paths:
   comma_dashcam:
     runOnDemand: /app/docker/stream-fifo.sh
     runOnDemandRestart: yes
-    runOnDemandStartTimeout: 10s
+    runOnDemandStartTimeout: 15s
     runOnDemandCloseAfter: 5s
-    source: udp://238.0.0.1:1234
+    source: publisher
 rtspAddress: :8554
 rtmpAddress: :1935
 hlsAddress: :8888
@@ -65,7 +65,7 @@ paths:
   comma_dashcam:
     runOnInit: /app/docker/stream-fifo.sh
     runOnInitRestart: yes
-    source: udp://238.0.0.1:1234
+    source: publisher
 rtspAddress: :8554
 rtmpAddress: :1935
 hlsAddress: :8888
