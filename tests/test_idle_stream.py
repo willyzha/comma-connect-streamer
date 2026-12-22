@@ -1,0 +1,301 @@
+import io
+import json
+import os
+import sys
+import tempfile
+import threading
+import time
+import unittest
+from unittest.mock import MagicMock
+
+_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+_SRC = os.path.join(_ROOT, 'src')
+if _SRC not in sys.path:
+    sys.path.insert(0, _SRC)
+
+import config_manager
+from fifo_streamer import ClipsFifo, GenericSegment
+from frigate_control import FrigateController
+from status_card import StatusCardRenderer, format_status_text
+
+
+class _FakeHttpResp(io.BytesIO):
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *args):
+        self.close()
+        return False
+
+
+class TestFrigateController(unittest.TestCase):
+    def _make_controller(self, mode, urlopen_fn=None):
+        fake_client = MagicMock()
+        fake_info = MagicMock()
+        fake_client.publish.return_value = fake_info
+        ctrl = FrigateController(
+            mode=mode,
+            mqtt_host='192.168.1.9',
+            mqtt_port=1883,
+            topic_prefix='frigate',
+            camera_name='comma_dashcam',
+            client_factory=lambda: fake_client,
+            urlopen_fn=urlopen_fn,
+        )
+        return ctrl, fake_client
+
+    def test_auto_disable_topics(self):
+        ctrl, client = self._make_controller('frigate_auto_disable')
+        self.assertTrue(ctrl.activate_for_stream())
+        published = [(c.args[0], c.args[1]) for c in client.publish.call_args_list]
+        self.assertEqual(published, [
+            ('frigate/comma_dashcam/enabled/set', 'ON'),
+            ('frigate/comma_dashcam/recordings/set', 'ON'),
+            ('frigate/comma_dashcam/detect/set', 'ON'),
+        ])
+
+        client.publish.reset_mock()
+        self.assertTrue(ctrl.deactivate_after_stream())
+        published_off = [(c.args[0], c.args[1]) for c in client.publish.call_args_list]
+        self.assertEqual(published_off, [
+            ('frigate/comma_dashcam/enabled/set', 'OFF'),
+        ])
+
+    def test_record_pause_topics(self):
+        ctrl, client = self._make_controller('frigate_record_pause')
+        self.assertTrue(ctrl.activate_for_stream())
+        published = [(c.args[0], c.args[1]) for c in client.publish.call_args_list]
+        self.assertEqual(published, [
+            ('frigate/comma_dashcam/recordings/set', 'ON'),
+            ('frigate/comma_dashcam/detect/set', 'ON'),
+        ])
+
+        client.publish.reset_mock()
+        self.assertTrue(ctrl.deactivate_after_stream())
+        published_off = [(c.args[0], c.args[1]) for c in client.publish.call_args_list]
+        self.assertEqual(published_off, [
+            ('frigate/comma_dashcam/recordings/set', 'OFF'),
+            ('frigate/comma_dashcam/detect/set', 'OFF'),
+        ])
+
+    def test_always_on_is_noop(self):
+        ctrl, client = self._make_controller('always_on')
+        self.assertTrue(ctrl.activate_for_stream())
+        self.assertTrue(ctrl.deactivate_after_stream())
+        client.publish.assert_not_called()
+
+    def test_mediamtx_reader_ready_and_wait(self):
+        responses = [
+            json.dumps({'ready': True, 'readers': []}).encode('utf-8'),
+            json.dumps({'ready': False, 'readers': [{'type': 'rtspSession'}]}).encode('utf-8'),
+            json.dumps({'ready': True, 'readers': [{'type': 'rtspSession'}]}).encode('utf-8'),
+        ]
+        idx = {'i': 0}
+
+        def fake_urlopen(_req, timeout=2.0):
+            body = responses[min(idx['i'], len(responses) - 1)]
+            idx['i'] += 1
+            return _FakeHttpResp(body)
+
+        ctrl, _ = self._make_controller('frigate_auto_disable', urlopen_fn=fake_urlopen)
+        self.assertFalse(ctrl.is_reader_ready())
+        self.assertFalse(ctrl.is_reader_ready())
+        self.assertTrue(ctrl.is_reader_ready())
+
+        idx['i'] = 0
+        self.assertTrue(ctrl.wait_for_reader(timeout_s=5.0, poll_interval=0.0, sleep_fn=lambda _s: None))
+
+        def fail_urlopen(_req, timeout=2.0):
+            raise OSError('connection refused')
+
+        ctrl_down, _ = self._make_controller('frigate_auto_disable', urlopen_fn=fail_urlopen)
+        self.assertFalse(ctrl_down.wait_for_reader(timeout_s=0.05, poll_interval=0.01))
+
+
+class TestStatusCardRenderer(unittest.TestCase):
+    def test_format_status_text_fields(self):
+        text = format_status_text({
+            'device_state': 'standby',
+            'battery_voltage': 12.18,
+            'address': '123 Main St, Salt Lake City, UT',
+            'lat': 40.76,
+            'lng': -111.87,
+            'time': 1797902601000,
+        })
+        self.assertIn('COMMA DASHCAM  |  STANDBY', text)
+        self.assertIn('12V Battery: 12.18 V', text)
+        self.assertIn('Location: 123 Main St, Salt Lake City, UT', text)
+        self.assertIn('Last Fix:', text)
+
+        empty_text = format_status_text(None)
+        self.assertIn('PARKED', empty_text)
+
+    def test_render_caching_and_fallback(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            loc_file = os.path.join(tmpdir, 'last_location.json')
+            fallback_file = os.path.join(tmpdir, 'offline.ts')
+            with open(fallback_file, 'wb') as f:
+                f.write(b'FALLBACK_TS')
+            with open(loc_file, 'w', encoding='utf-8') as f:
+                json.dump({'device_state': 'standby', 'battery_voltage': 12.2, 'lat': 40.1, 'lng': -111.8}, f)
+
+            calls = []
+
+            def fake_ffmpeg(cmd, **kwargs):
+                calls.append(cmd)
+                out_path = cmd[-1]
+                with open(out_path, 'wb') as f:
+                    f.write(f'RENDER_{len(calls)}'.encode('ascii'))
+                return 0
+
+            renderer = StatusCardRenderer(
+                width=1052,
+                height=660,
+                location_cache_path=loc_file,
+                fallback_clip_path=fallback_file,
+                cache_dir=tmpdir,
+                dynamic_enabled=True,
+                duration_s=2,
+                subprocess_call=fake_ffmpeg,
+            )
+
+            first = renderer.get_bytes()
+            second = renderer.get_bytes()
+            self.assertEqual(first, b'RENDER_1')
+            self.assertEqual(second, b'RENDER_1')
+            self.assertEqual(len(calls), 1)
+            self.assertIn('color=c=#111827:s=1052x660:r=20:d=2', ' '.join(calls[0]))
+
+            # Change battery voltage -> triggers re-render
+            with open(loc_file, 'w', encoding='utf-8') as f:
+                json.dump({'device_state': 'powered_off', 'battery_voltage': 12.0, 'lat': 40.1, 'lng': -111.8}, f)
+            third = renderer.get_bytes()
+            self.assertEqual(third, b'RENDER_2')
+            self.assertEqual(len(calls), 2)
+
+            # Fallback when ffmpeg fails
+            failing_renderer = StatusCardRenderer(
+                width=1052,
+                height=660,
+                location_cache_path=loc_file,
+                fallback_clip_path=fallback_file,
+                cache_dir=tmpdir,
+                dynamic_enabled=True,
+                subprocess_call=lambda cmd, **kw: 1,
+            )
+            self.assertEqual(failing_renderer.get_bytes(), b'FALLBACK_TS')
+
+
+class TestOnDemandClipsFifo(unittest.TestCase):
+    def test_on_demand_dormant_wake_preroll_clip_tail_idle(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            fifo_path = os.path.join(tmpdir, 'test.fifo')
+            loading_path = os.path.join(tmpdir, 'loading.ts')
+            clip_path = os.path.join(tmpdir, 'clip.ts')
+            os.mkfifo(fifo_path)
+            with open(loading_path, 'wb') as f:
+                f.write(b'[PRE]')
+            with open(clip_path, 'wb') as f:
+                f.write(b'[REAL_CLIP]')
+
+            events = []
+            received = bytearray()
+            stop_reader = threading.Event()
+            reader_started = threading.Event()
+
+            def start_reader():
+                reader_started.set()
+                rfd = os.open(fifo_path, os.O_RDONLY)
+                try:
+                    while not stop_reader.is_set():
+                        chunk = os.read(rfd, 4096)
+                        if not chunk:
+                            break
+                        received.extend(chunk)
+                finally:
+                    os.close(rfd)
+
+            reader_thread_holder = {}
+
+            def on_start():
+                events.append('start')
+                t = threading.Thread(target=start_reader, daemon=True)
+                reader_thread_holder['t'] = t
+                t.start()
+
+            def on_idle():
+                events.append('idle')
+                stop_reader.set()
+
+            fifo = ClipsFifo(
+                fifo_path=fifo_path,
+                loading_clip_path=loading_path,
+                offline_clip_bytes_source=b'[CARD]',
+                delete_clips=False,
+                write_timestamps=False,
+                on_demand=True,
+                on_stream_start=on_start,
+                on_stream_idle=on_idle,
+                is_reader_ready_func=lambda: reader_started.is_set(),
+                offline_bytes_provider=lambda: b'[CARD]',
+                preroll_seconds=1,
+                tail_seconds=1,
+                chunk_duration_seconds=0.1,
+                idle_poll_interval=0.1,
+                fifo_open_timeout_s=5.0,
+            )
+
+            try:
+                # Stay dormant while no clip and no reader
+                time.sleep(0.35)
+                self.assertEqual(events, [])
+
+                seg = GenericSegment('r1', 0, 1700000000000, 1700000060000, 'http://example/0')
+                fifo.AddClip(seg, clip_path)
+
+                # Wait for start -> preroll -> real clip -> tail -> idle
+                deadline = time.monotonic() + 8.0
+                while 'idle' not in events and time.monotonic() < deadline:
+                    time.sleep(0.1)
+
+                self.assertEqual(events, ['start', 'idle'])
+                payload = bytes(received)
+                self.assertIn(b'[PRE]', payload)
+                self.assertIn(b'[REAL_CLIP]', payload)
+                self.assertIn(b'[CARD]', payload)
+                self.assertLess(payload.index(b'[PRE]'), payload.index(b'[REAL_CLIP]'))
+                self.assertLess(payload.index(b'[REAL_CLIP]'), payload.index(b'[CARD]'))
+            finally:
+                stop_reader.set()
+                fifo.Stop()
+                rt = reader_thread_holder.get('t')
+                if rt:
+                    rt.join(timeout=2)
+
+
+class TestIdleConfigSchema(unittest.TestCase):
+    def test_validate_idle_stream_config(self):
+        cleaned, errors = config_manager.validate_updates({
+            'IDLE_STREAM_MODE': 'frigate_auto_disable',
+            'DYNAMIC_OFFLINE_CARD': 'true',
+            'FRIGATE_MQTT_PREFIX': 'frigate',
+            'FRIGATE_CAMERA_NAME': 'comma_dashcam',
+            'FRIGATE_PREROLL_SECONDS': '6',
+            'FRIGATE_TAIL_SECONDS': '15',
+        })
+        self.assertEqual(errors, [])
+        self.assertEqual(cleaned['IDLE_STREAM_MODE'], 'frigate_auto_disable')
+        self.assertEqual(cleaned['DYNAMIC_OFFLINE_CARD'], 'True')
+        self.assertEqual(cleaned['FRIGATE_PREROLL_SECONDS'], '6')
+        self.assertEqual(cleaned['FRIGATE_TAIL_SECONDS'], '15')
+
+        _, bad_errors = config_manager.validate_updates({
+            'IDLE_STREAM_MODE': 'bogus',
+            'FRIGATE_PREROLL_SECONDS': '99',
+            'FRIGATE_TAIL_SECONDS': '1',
+        })
+        self.assertEqual(len(bad_errors), 3)
+
+
+if __name__ == '__main__':
+    unittest.main()

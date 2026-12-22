@@ -1,3 +1,4 @@
+import errno
 import os
 import threading
 import queue
@@ -39,7 +40,17 @@ class ClipsFifo:
                write_timestamps: bool = False,
                write_text_video_func = None, # Function to call to write text video: func(input_video, output_video, timestamp_str, segment)
                mark_segment_processed_func = None, # Function to call to mark segment processed: func(segment)
-               segment_dataclass = GenericSegment # Dataclass type for segment, allows for specific type hinting
+               segment_dataclass = GenericSegment, # Dataclass type for segment, allows for specific type hinting
+               on_demand: bool = False,
+               on_stream_start = None,
+               on_stream_idle = None,
+               is_reader_ready_func = None,
+               offline_bytes_provider = None,
+               preroll_seconds: int = 6,
+               tail_seconds: int = 15,
+               chunk_duration_seconds: float = 2.0,
+               fifo_open_timeout_s: float = 15.0,
+               idle_poll_interval: float = 1.0,
               ):
     self.__fifo_path = fifo_path
     self.__loading_clip_path = loading_clip_path
@@ -49,6 +60,19 @@ class ClipsFifo:
     self.__write_text_video_func = write_text_video_func
     self.__mark_segment_processed_func = mark_segment_processed_func
     self.__segment_dataclass = segment_dataclass # Store the dataclass type if needed for internal operations
+    self.__on_demand = bool(on_demand)
+    self.__on_stream_start = on_stream_start
+    self.__on_stream_idle = on_stream_idle
+    self.__is_reader_ready_func = is_reader_ready_func
+    self.__offline_bytes_provider = offline_bytes_provider
+    self.__preroll_seconds = max(0, int(preroll_seconds))
+    self.__tail_seconds = max(0, int(tail_seconds))
+    self.__chunk_duration_seconds = max(0.1, float(chunk_duration_seconds))
+    self.__fifo_open_timeout_s = max(0.5, float(fifo_open_timeout_s))
+    self.__idle_poll_interval = max(0.05, float(idle_poll_interval))
+    self.__manage_preroll = bool(self.__on_demand or self.__on_stream_start is not None)
+    self.__cached_offline_bytes: bytes | None = None
+    self.__cached_loading_bytes: bytes | None = None
 
     self.__run = True
     self.__setup_fifo = queue.Queue(maxsize=10)
@@ -126,8 +150,8 @@ class ClipsFifo:
 
       logger.debug(f"__ProcessSetup: loaded {len(clip_bytes)} bytes")
 
-      # If FIFO queue is empty throw in a loading screen first
-      if self.__fifo.empty() and self.__loading_clip_path:
+      # In legacy mode, queue a loading clip bridge when FIFO queue is empty
+      if not self.__manage_preroll and self.__fifo.empty() and self.__loading_clip_path:
         try:
           with open(self.__loading_clip_path, "rb") as fp:
             logger.debug("Queueing loading clip bridge")
@@ -140,50 +164,253 @@ class ClipsFifo:
       self.__fifo.put((segment, final_clip_file, clip_bytes, callback), timeout=120)
       self.__setup_fifo.task_done()
 
-  def __ProcessQueue(self):
-    fifo_fp = None
+  def _get_offline_bytes(self) -> bytes:
+    if self.__offline_bytes_provider is not None:
+      try:
+        data = self.__offline_bytes_provider()
+        if data:
+          return data
+      except Exception as e:
+        logger.error(f"Error from offline_bytes_provider: {e}")
+    if self.__cached_offline_bytes is not None:
+      return self.__cached_offline_bytes
+    if isinstance(self.__offline_clip_bytes_source, str):
+      with open(self.__offline_clip_bytes_source, "rb") as frame:
+        self.__cached_offline_bytes = frame.read()
+    else:
+      self.__cached_offline_bytes = self.__offline_clip_bytes_source or b""
+    return self.__cached_offline_bytes
+
+  def _get_loading_bytes(self) -> bytes:
+    if self.__cached_loading_bytes is not None:
+      return self.__cached_loading_bytes
+    if self.__loading_clip_path and os.path.isfile(self.__loading_clip_path):
+      try:
+        with open(self.__loading_clip_path, "rb") as fp:
+          self.__cached_loading_bytes = fp.read()
+          return self.__cached_loading_bytes
+      except Exception as e:
+        logger.warning(f"Error reading loading clip {self.__loading_clip_path}: {e}")
+    return self._get_offline_bytes()
+
+  def _try_open_fifo_nonblocking(self):
+    try:
+      fd = os.open(self.__fifo_path, os.O_WRONLY | os.O_NONBLOCK)
+      os.set_blocking(fd, True)
+      return os.fdopen(fd, "wb")
+    except FileNotFoundError:
+      try:
+        os.mkfifo(self.__fifo_path)
+      except FileExistsError:
+        pass
+      return None
+    except OSError as e:
+      if e.errno in (errno.ENXIO, errno.EAGAIN):
+        return None
+      raise
+
+  def _wait_open_fifo_for_stream(self):
+    deadline = time.monotonic() + self.__fifo_open_timeout_s
+    while self.__run:
+      fp = self._try_open_fifo_nonblocking()
+      if fp is not None:
+        logger.debug(f"Opened FIFO for active stream: {self.__fifo_path}")
+        return fp
+      if time.monotonic() >= deadline:
+        logger.warning(f"Timed out waiting for FIFO reader on {self.__fifo_path}.")
+        return None
+      time.sleep(0.25)
+    return None
+
+  def _run_preroll(self, fifo_fp):
+    if self.__preroll_seconds <= 0:
+      return fifo_fp
+    preroll_bytes = self._get_loading_bytes()
+    if not preroll_bytes:
+      return fifo_fp
+
+    start = time.monotonic()
+    min_ready_wait = min(self.__preroll_seconds, 4)
+    max_wait = self.__preroll_seconds + 6.0
+    ready_since = None
+    logger.info("Streaming wake pre-roll while waiting for RTSP reader...")
 
     while self.__run:
-      # Ensure FIFO is open
-      if fifo_fp is None:
-          try:
-              fifo_fp = open(self.__fifo_path, "wb")
-              logger.debug(f"Opened FIFO: {self.__fifo_path}")
-          except FileNotFoundError:
-              os.mkfifo(self.__fifo_path)
-              fifo_fp = open(self.__fifo_path, "wb")
-          except Exception as e:
-              logger.error(f"Error opening FIFO {self.__fifo_path}: {e}")
-              time.sleep(5)
-              continue
-
-      # If FIFO is empty, write offline clip frames
-      while self.__fifo.empty() and self.__run:
+      try:
+        fifo_fp.write(preroll_bytes)
+        fifo_fp.flush()
+      except BrokenPipeError:
+        logger.warning(f"Broken pipe during pre-roll on {self.__fifo_path}.")
         try:
-          if isinstance(self.__offline_clip_bytes_source, str): # It's a path
-            with open(self.__offline_clip_bytes_source, "rb") as frame:
-              offline_bytes = frame.read()
-          else: # It's raw bytes
-            offline_bytes = self.__offline_clip_bytes_source
+          fifo_fp.close()
+        except Exception:
+          pass
+        return None
 
-          fifo_fp.write(offline_bytes)
+      now = time.monotonic()
+      elapsed = now - start
+
+      if self.__is_reader_ready_func is None:
+        if elapsed >= self.__preroll_seconds:
+          return fifo_fp
+      else:
+        try:
+          ready = bool(self.__is_reader_ready_func())
+        except Exception:
+          ready = False
+        if ready:
+          if ready_since is None:
+            ready_since = now
+            logger.info("MediaMTX reader ready; completing lock-in pre-roll before real clip.")
+          if (now - ready_since) >= 2.0 and elapsed >= min_ready_wait:
+            return fifo_fp
+        else:
+          ready_since = None
+
+        if elapsed >= max_wait:
+          logger.warning("Pre-roll handshake timed out; proceeding with real clip.")
+          return fifo_fp
+
+      time.sleep(min(0.5, self.__chunk_duration_seconds))
+    return fifo_fp
+
+  def __ProcessQueue(self):
+    fifo_fp = None
+    stream_active = False
+    idle_since = None
+
+    while self.__run:
+      # When queue is empty, handle tail flush, dormant on-demand idle, or legacy offline loop
+      if self.__fifo.empty():
+        if stream_active:
+          if not self.__setup_fifo.empty():
+            idle_since = None
+          elif idle_since is None:
+            idle_since = time.monotonic()
+
+          elapsed_idle = (time.monotonic() - idle_since) if idle_since is not None else 0.0
+          if self.__tail_seconds > 0 and elapsed_idle < self.__tail_seconds:
+            if fifo_fp is None:
+              fifo_fp = self._try_open_fifo_nonblocking()
+            if fifo_fp is not None:
+              try:
+                fifo_fp.write(self._get_offline_bytes())
+                fifo_fp.flush()
+              except BrokenPipeError:
+                logger.warning(f"Broken pipe during tail flush on {self.__fifo_path}. Closing...")
+                try:
+                  fifo_fp.close()
+                except Exception:
+                  pass
+                fifo_fp = None
+              except Exception as e:
+                logger.error(f"Error writing tail frame: {e}")
+            time.sleep(min(0.5, self.__chunk_duration_seconds))
+            continue
+
+          # Tail flush finished: mark stream idle and notify Frigate
+          if self.__on_stream_idle is not None:
+            try:
+              self.__on_stream_idle()
+            except Exception as e:
+              logger.error(f"Error in on_stream_idle callback: {e}")
+          stream_active = False
+          idle_since = None
+          if self.__on_demand and fifo_fp is not None:
+            try:
+              fifo_fp.close()
+            except Exception:
+              pass
+            fifo_fp = None
+            logger.info("Stream idle; closed FIFO (on-demand dormant mode).")
+          continue
+
+        # Not stream_active
+        if self.__on_demand:
+          if fifo_fp is None:
+            try:
+              fifo_fp = self._try_open_fifo_nonblocking()
+            except Exception as e:
+              logger.error(f"Error probing FIFO {self.__fifo_path}: {e}")
+              time.sleep(self.__idle_poll_interval)
+              continue
+            if fifo_fp is None:
+              time.sleep(self.__idle_poll_interval)
+              continue
+            logger.info("Manual RTSP reader detected while parked; serving status card.")
+          try:
+            fifo_fp.write(self._get_offline_bytes())
+            fifo_fp.flush()
+          except BrokenPipeError:
+            logger.info("Manual RTSP reader disconnected; returning to dormant idle.")
+            try:
+              fifo_fp.close()
+            except Exception:
+              pass
+            fifo_fp = None
+            time.sleep(self.__idle_poll_interval)
+            continue
+          except Exception as e:
+            logger.error(f"Error writing on-demand status card: {e}")
+            time.sleep(self.__idle_poll_interval)
+          time.sleep(min(0.5, self.__chunk_duration_seconds))
+          continue
+
+        # Legacy / frigate_record_pause always-connected FIFO mode
+        if fifo_fp is None:
+          try:
+            fifo_fp = open(self.__fifo_path, "wb")
+            logger.debug(f"Opened FIFO: {self.__fifo_path}")
+          except FileNotFoundError:
+            os.mkfifo(self.__fifo_path)
+            fifo_fp = open(self.__fifo_path, "wb")
+          except Exception as e:
+            logger.error(f"Error opening FIFO {self.__fifo_path}: {e}")
+            time.sleep(5)
+            continue
+        try:
+          fifo_fp.write(self._get_offline_bytes())
           fifo_fp.flush()
         except BrokenPipeError:
           logger.warning(f"Broken pipe while writing offline clip to {self.__fifo_path}. Reopening...")
           fifo_fp.close()
           fifo_fp = None
-          break # Outer loop will reopen
+          continue
         except Exception as e:
           logger.error(f"Error processing offline clip: {e}")
           time.sleep(5)
-        time.sleep(1) # Prevent busy-waiting
+        time.sleep(min(1.0, self.__chunk_duration_seconds))
+        continue
 
-      if not self.__run or fifo_fp is None:
-          continue
-
+      # Real clip is waiting in self.__fifo
+      idle_since = None
       try:
         segment, clip_file, clip_bytes, callback = self.__fifo.get(timeout=1)
       except queue.Empty:
+        continue
+
+      if self.__manage_preroll and not stream_active:
+        if self.__on_stream_start is not None:
+          try:
+            self.__on_stream_start()
+          except Exception as e:
+            logger.error(f"Error in on_stream_start callback: {e}")
+        stream_active = True
+        if fifo_fp is None:
+          fifo_fp = self._wait_open_fifo_for_stream() if self.__on_demand else open(self.__fifo_path, "wb")
+        if fifo_fp is not None:
+          fifo_fp = self._run_preroll(fifo_fp)
+      elif fifo_fp is None:
+        try:
+          fifo_fp = self._wait_open_fifo_for_stream() if self.__on_demand else open(self.__fifo_path, "wb")
+        except Exception as e:
+          logger.error(f"Error opening FIFO {self.__fifo_path}: {e}")
+          fifo_fp = None
+
+      if fifo_fp is None:
+        self.__fifo.put((segment, clip_file, clip_bytes, callback))
+        self.__fifo.task_done()
+        time.sleep(1)
         continue
 
       if clip_file is not None:
@@ -211,10 +438,13 @@ class ClipsFifo:
         logger.debug(f"Finished streaming: {path.basename(clip_file)}")
       self.__callback_fifo.put((segment, clip_file, callback))
       self.__fifo.task_done()
-    
+
     # Cleanup on exit
     if fifo_fp:
-        fifo_fp.close()
+        try:
+          fifo_fp.close()
+        except Exception:
+          pass
 
   def __ProcessCallback(self):
     while self.__run:
@@ -249,7 +479,10 @@ class ClipsFifo:
 
   def __Watchdog(self):
     while self.__run:
-      time.sleep(30)
+      for _ in range(30):
+        if not self.__run:
+          return
+        time.sleep(1)
       if not self.Alive():
         logger.error("ClipsFifo watchdog triggered. One or more threads are not alive.")
         self.Stop()

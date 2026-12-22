@@ -90,6 +90,12 @@ ENABLE_REVERSE_GEOCODE=True
 | `UPSCALE_SHARPEN_STRENGTH` | `0.5` | Contrast Adaptive Sharpening strength (`0.0`, `0.3`, `0.5`, `0.7`, `0.9`) |
 | `DEWARP_FISHEYE` | `False` | Rectify Comma 3/3X wide-angle fisheye clips into a flat rectangle (`v360`) |
 | `DEWARP_FOV` | `100` | Rectilinear horizontal FOV in degrees (`90`, `100`, `105`, `110`) |
+| `IDLE_STREAM_MODE` | `always_on` | Idle behavior when parked: `frigate_auto_disable`, `frigate_record_pause`, or `always_on` |
+| `DYNAMIC_OFFLINE_CARD` | `True` | Render a compact 2s parked status card (battery, state, location) instead of static offline clip |
+| `FRIGATE_MQTT_PREFIX` | `frigate` | MQTT topic prefix configured in Frigate |
+| `FRIGATE_CAMERA_NAME` | `comma_dashcam` | Camera name in Frigate to control via MQTT |
+| `FRIGATE_PREROLL_SECONDS` | `6` | Seconds of pre-roll streamed while Frigate connects before Frame 0 of a real clip |
+| `FRIGATE_TAIL_SECONDS` | `15` | Seconds of tail frames streamed after the last clip before disabling/pausing Frigate |
 | `DISABLE_COMMA` | `False` | Disable driving clip downloader |
 | `TIME_RANGE_DAYS` | `3` | How many days back to search for driving clips |
 | `ENABLE_MQTT` | `False` | Enable Home Assistant MQTT device tracker & sensors |

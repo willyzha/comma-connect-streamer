@@ -22,7 +22,10 @@ from timezonefinder import TimezoneFinder
 from fifo_streamer import ClipsFifo, GenericSegment
 
 from comma_auth import CommaAuth
-from comma_api import make_api_request, DONGLE_ID, auth, get_config, api_session, API_BASE_URL
+import tempfile
+from comma_api import make_api_request, DONGLE_ID, auth, get_config, api_session, API_BASE_URL, get_location_cache_file
+from frigate_control import FrigateController
+from status_card import StatusCardRenderer
 
 # CONFIGS (with ENV / config.conf overrides via comma_api)
 WRITE_TIMESTAMPS = get_config('WRITE_TIMESTAMPS', True, type=bool)
@@ -38,6 +41,16 @@ DEWARP_FOV_MAP = {
   '105': (105, 71),
   '110': (110, 74),
 }
+IDLE_STREAM_MODE = str(get_config('IDLE_STREAM_MODE', 'always_on')).strip().lower()
+DYNAMIC_OFFLINE_CARD = get_config('DYNAMIC_OFFLINE_CARD', True, type=bool)
+FRIGATE_MQTT_PREFIX = get_config('FRIGATE_MQTT_PREFIX', 'frigate')
+FRIGATE_CAMERA_NAME = get_config('FRIGATE_CAMERA_NAME', 'comma_dashcam')
+FRIGATE_PREROLL_SECONDS = get_config('FRIGATE_PREROLL_SECONDS', 6, type=int)
+FRIGATE_TAIL_SECONDS = get_config('FRIGATE_TAIL_SECONDS', 15, type=int)
+MQTT_HOST = get_config('MQTT_HOST', 'localhost')
+MQTT_PORT = get_config('MQTT_PORT', 1883, type=int)
+MQTT_USER = get_config('MQTT_USER', None)
+MQTT_PASS = get_config('MQTT_PASSWORD', None)
 DELETE_CLIPS = get_config('DELETE_CLIPS', True, type=bool)
 LOG_LEVEL_STR = get_config('LOG_LEVEL', 'INFO')
 LOG_LEVEL = getattr(logging, LOG_LEVEL_STR.upper(), logging.INFO)
@@ -110,9 +123,9 @@ def _build_dewarp_filter(target_w: int | None = None, target_h: int | None = Non
   return base
 
 
-def prepare_upscaled_asset(src_path: str, dst_path: str) -> str:
-  """Pre-scales loading/offline fallback assets to 1052x660 H.264 so FIFO stream-copy stays resolution-matched."""
-  if not UPSCALE_VIDEO or not src_path or not os.path.isfile(src_path):
+def prepare_upscaled_asset(src_path: str, dst_path: str, max_duration: int | None = None) -> str:
+  """Pre-scales loading/offline fallback assets to 1052x660 H.264 (and optionally trims duration)."""
+  if (not UPSCALE_VIDEO and max_duration is None) or not src_path or not os.path.isfile(src_path):
     return src_path
 
   dst_dir = os.path.dirname(os.path.abspath(dst_path))
@@ -125,7 +138,12 @@ def prepare_upscaled_asset(src_path: str, dst_path: str) -> str:
     "-nostats",
     "-y",
     "-i", src_path,
-    "-vf", f"scale={UPSCALE_WIDTH}:{UPSCALE_HEIGHT}:flags=lanczos",
+  ]
+  if max_duration is not None and max_duration > 0:
+    cmd.extend(["-t", str(max_duration)])
+  if UPSCALE_VIDEO:
+    cmd.extend(["-vf", f"scale={UPSCALE_WIDTH}:{UPSCALE_HEIGHT}:flags=lanczos"])
+  cmd.extend([
     "-c:v", "libx264",
     "-preset", "veryfast",
     "-crf", "18",
@@ -138,7 +156,7 @@ def prepare_upscaled_asset(src_path: str, dst_path: str) -> str:
     "-an",
     "-f", "mpegts",
     dst_path,
-  ]
+  ])
   ret = subprocess.call(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.STDOUT)
   if ret == 0 and os.path.isfile(dst_path):
     return dst_path
@@ -430,14 +448,42 @@ def main():
   try:
     logger.info(
         f"Starting comma_download.py (API: {API_BASE_URL}, upscale={UPSCALE_VIDEO}, "
-        f"cas={UPSCALE_SHARPEN_STRENGTH}, dewarp={DEWARP_FISHEYE}, dewarp_fov={DEWARP_FOV})"
+        f"cas={UPSCALE_SHARPEN_STRENGTH}, dewarp={DEWARP_FISHEYE}, dewarp_fov={DEWARP_FOV}, "
+        f"idle_mode={IDLE_STREAM_MODE}, dynamic_card={DYNAMIC_OFFLINE_CARD})"
     )
     db = CommaDatabase()
     db.create()
     db.cleanup_unprocessed()
-    asset_cache_dir = os.path.dirname(DOWNLOAD_PATH.rstrip('/')) or '/dev/shm/dashcam'
+    asset_cache_dir = '/dev/shm/dashcam' if os.path.isdir('/dev/shm') else tempfile.gettempdir()
     active_loading_path = prepare_upscaled_asset(LOADING_PATH, os.path.join(asset_cache_dir, 'loading_2x.ts'))
-    active_offline_path = prepare_upscaled_asset(OFFLINE_PATH, os.path.join(asset_cache_dir, 'offline_2x.ts'))
+    offline_dst = 'offline_2x_2s.ts' if UPSCALE_VIDEO else 'offline_2s.ts'
+    active_offline_path = prepare_upscaled_asset(OFFLINE_PATH, os.path.join(asset_cache_dir, offline_dst), max_duration=2)
+
+    card_w, card_h = (UPSCALE_WIDTH, UPSCALE_HEIGHT) if UPSCALE_VIDEO else (526, 330)
+    status_card = StatusCardRenderer(
+        width=card_w,
+        height=card_h,
+        location_cache_path=get_location_cache_file(),
+        fallback_clip_path=active_offline_path,
+        ffmpeg_path=FFMPEG_PATH,
+        font_path=FONT_PATH,
+        cache_dir=asset_cache_dir,
+        dynamic_enabled=DYNAMIC_OFFLINE_CARD,
+        duration_s=2,
+    )
+    frigate_ctrl = FrigateController(
+        mode=IDLE_STREAM_MODE,
+        mqtt_host=MQTT_HOST,
+        mqtt_port=MQTT_PORT,
+        mqtt_user=MQTT_USER,
+        mqtt_password=MQTT_PASS,
+        topic_prefix=FRIGATE_MQTT_PREFIX,
+        camera_name=FRIGATE_CAMERA_NAME,
+    )
+    if IDLE_STREAM_MODE in ('frigate_auto_disable', 'frigate_record_pause'):
+      frigate_ctrl.deactivate_after_stream()
+
+    on_demand_mode = (IDLE_STREAM_MODE == 'frigate_auto_disable')
     fifo = ClipsFifo(
         fifo_path=FIFO_PATH,
         loading_clip_path=active_loading_path,
@@ -446,7 +492,14 @@ def main():
         write_timestamps=(WRITE_TIMESTAMPS or UPSCALE_VIDEO or DEWARP_FISHEYE),
         write_text_video_func=WriteTextVideo,
         mark_segment_processed_func=db.mark_segment_processed,
-        segment_dataclass=Segment
+        segment_dataclass=Segment,
+        on_demand=on_demand_mode,
+        on_stream_start=frigate_ctrl.activate_for_stream if IDLE_STREAM_MODE != 'always_on' else None,
+        on_stream_idle=frigate_ctrl.deactivate_after_stream if IDLE_STREAM_MODE != 'always_on' else None,
+        is_reader_ready_func=frigate_ctrl.is_reader_ready if IDLE_STREAM_MODE != 'always_on' else None,
+        offline_bytes_provider=status_card.get_bytes,
+        preroll_seconds=FRIGATE_PREROLL_SECONDS,
+        tail_seconds=FRIGATE_TAIL_SECONDS,
     )
 
     end_time = datetime.now(UTC) - END_TIMEDELTA

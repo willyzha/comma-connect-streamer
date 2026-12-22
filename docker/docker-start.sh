@@ -34,10 +34,33 @@ ln -sf /config/config.conf /app/config.conf
 ln -sf /config/config.conf /app/config.env
 ln -sf /config/config.conf /app/.env
 
-# --- 3. MediaMTX Config Generation ---
+# --- 3. MediaMTX Config & Lifecycle Helpers ---
 # We always generate this in /tmp so it's ephemeral and stays up-to-date with image updates
-echo "Generating ephemeral mediamtx.yml in /tmp..."
-cat <<EOF > /tmp/mediamtx.yml
+MEDIAMTX_PID=""
+write_mediamtx_config() {
+  IDLE_STREAM_MODE=$(python3 -c "from config_manager import get_config; print(str(get_config('IDLE_STREAM_MODE', 'always_on')).strip().lower())")
+  if [ "$IDLE_STREAM_MODE" = "frigate_auto_disable" ]; then
+    echo "Generating ephemeral mediamtx.yml in /tmp (mode: on-demand / frigate_auto_disable)..."
+    cat <<EOF > /tmp/mediamtx.yml.new
+api: yes
+apiAddress: 127.0.0.1:9997
+paths:
+  comma_dashcam:
+    runOnDemand: /app/docker/stream-fifo.sh
+    runOnDemandRestart: yes
+    runOnDemandStartTimeout: 10s
+    runOnDemandCloseAfter: 5s
+    source: udp://238.0.0.1:1234
+rtspAddress: :8554
+rtmpAddress: :1935
+hlsAddress: :8888
+webrtcAddress: :8889
+EOF
+  else
+    echo "Generating ephemeral mediamtx.yml in /tmp (mode: always-on / ${IDLE_STREAM_MODE})..."
+    cat <<EOF > /tmp/mediamtx.yml.new
+api: yes
+apiAddress: 127.0.0.1:9997
 paths:
   comma_dashcam:
     runOnInit: /app/docker/stream-fifo.sh
@@ -48,6 +71,34 @@ rtmpAddress: :1935
 hlsAddress: :8888
 webrtcAddress: :8889
 EOF
+  fi
+}
+
+ensure_mediamtx() {
+  write_mediamtx_config
+  local need_restart=0
+  if [ ! -f /tmp/mediamtx.yml ] || ! cmp -s /tmp/mediamtx.yml /tmp/mediamtx.yml.new; then
+    need_restart=1
+  elif [ -z "$MEDIAMTX_PID" ] || ! kill -0 "$MEDIAMTX_PID" 2>/dev/null; then
+    need_restart=1
+  fi
+
+  if [ "$need_restart" -eq 1 ]; then
+    if [ -n "$MEDIAMTX_PID" ] && kill -0 "$MEDIAMTX_PID" 2>/dev/null; then
+      echo "Restarting MediaMTX to apply updated idle stream mode..."
+      kill "$MEDIAMTX_PID" 2>/dev/null
+      wait "$MEDIAMTX_PID" 2>/dev/null
+    fi
+    mv /tmp/mediamtx.yml.new /tmp/mediamtx.yml
+    echo "Starting MediaMTX..."
+    /usr/local/bin/mediamtx /tmp/mediamtx.yml &
+    MEDIAMTX_PID=$!
+    echo "$MEDIAMTX_PID" > /tmp/mediamtx.pid
+    sleep 2
+  else
+    rm -f /tmp/mediamtx.yml.new
+  fi
+}
 
 # --- 4. Database Initialization ---
 if [ ! -f "/config/comma_downloads.db" ]; then
@@ -57,13 +108,6 @@ fi
 
 # --- 5. Start Processes ---
 echo $$ > /tmp/supervisor.pid
-
-echo "Starting MediaMTX..."
-/usr/local/bin/mediamtx /tmp/mediamtx.yml &
-MEDIAMTX_PID=$!
-echo "$MEDIAMTX_PID" > /tmp/mediamtx.pid
-
-sleep 2
 
 COMMA_PID=""
 MQTT_PID=""
@@ -87,6 +131,7 @@ stop_workers() {
 
 start_workers() {
   stop_workers
+  ensure_mediamtx
 
   DISABLE_COMMA=$(python3 -c "from config_manager import get_config; print(str(get_config('DISABLE_COMMA', False, bool)).lower())")
   if [ "$DISABLE_COMMA" != "true" ]; then
@@ -130,7 +175,7 @@ trap cleanup SIGINT SIGTERM
 trap 'echo "Reloading worker services..."; start_workers' USR1
 
 # Wait for the primary streaming server process (MediaMTX), resuming cleanly across USR1 traps
-while kill -0 "$MEDIAMTX_PID" 2>/dev/null; do
+while [ -n "$MEDIAMTX_PID" ] && kill -0 "$MEDIAMTX_PID" 2>/dev/null; do
   wait "$MEDIAMTX_PID" 2>/dev/null
 done
 cleanup
