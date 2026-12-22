@@ -1,5 +1,6 @@
 import json
 import logging
+import threading
 import time
 from urllib.error import URLError
 from urllib.parse import quote
@@ -53,6 +54,10 @@ class FrigateController:
         self.mediamtx_path = str(mediamtx_path or 'comma_dashcam').strip().strip('/')
         self._client_factory = client_factory or _make_mqtt_client
         self._urlopen = urlopen_fn or urlopen
+        self._watcher_stop = threading.Event()
+        self._watcher_thread: threading.Thread | None = None
+        self._watcher_client = None
+        self._last_availability: str | None = None
 
     def _topic(self, setting: str) -> str:
         return f"{self.topic_prefix}/{self.camera_name}/{setting}/set"
@@ -205,3 +210,152 @@ class FrigateController:
             if time.monotonic() >= deadline:
                 return False
             sleep_fn(poll_interval)
+
+    def _availability_topic(self) -> str:
+        return f"{self.topic_prefix}/available"
+
+    def _handle_availability_message(
+        self,
+        topic: str,
+        payload: str,
+        retain: bool,
+        on_frigate_online,
+    ) -> bool:
+        expected_topic = self._availability_topic()
+        if str(topic or '').strip() != expected_topic:
+            return False
+        state = str(payload or '').strip().lower()
+        prev = self._last_availability
+        if state in ('online', 'offline'):
+            self._last_availability = state
+        if state == 'online' and (not retain or prev == 'offline'):
+            logger.info(
+                "Detected Frigate birth message (%s=online); requesting idle state resync.",
+                expected_topic,
+            )
+            if on_frigate_online is not None:
+                try:
+                    on_frigate_online()
+                except Exception as e:
+                    logger.error("Error in on_frigate_online callback: %s", e)
+            return True
+        return False
+
+    def start_availability_watcher(
+        self,
+        on_frigate_online,
+        initial_delay: float = 5.0,
+        max_delay: float = 60.0,
+    ) -> bool:
+        if self.mode == 'always_on' or mqtt is None or on_frigate_online is None:
+            return False
+        if self._watcher_thread is not None and self._watcher_thread.is_alive():
+            return True
+        self._watcher_stop.clear()
+
+        def _watch():
+            avail_topic = self._availability_topic()
+            client = self._client_factory()
+            if client is None:
+                logger.warning("paho-mqtt is unavailable; cannot watch %s.", avail_topic)
+                return
+            self._watcher_client = client
+            if self.mqtt_user and self.mqtt_password:
+                client.username_pw_set(self.mqtt_user, self.mqtt_password)
+            if hasattr(client, 'reconnect_delay_set'):
+                try:
+                    client.reconnect_delay_set(
+                        min_delay=max(1, int(initial_delay)),
+                        max_delay=max(1, int(max_delay)),
+                    )
+                except Exception:
+                    pass
+
+            def _on_connect(c, _userdata, _flags, rc, *_args):
+                if rc == 0:
+                    c.subscribe(avail_topic)
+                    logger.info("Subscribed to Frigate birth topic: %s", avail_topic)
+                else:
+                    logger.warning("Frigate birth watcher MQTT connect returned rc=%s", rc)
+
+            def _on_message(_c, _userdata, msg):
+                try:
+                    raw = msg.payload
+                    text = raw.decode('utf-8', errors='replace') if isinstance(raw, (bytes, bytearray)) else str(raw or '')
+                    self._handle_availability_message(
+                        str(msg.topic),
+                        text,
+                        bool(getattr(msg, 'retain', False)),
+                        on_frigate_online,
+                    )
+                except Exception as e:
+                    logger.debug("Error handling Frigate availability message: %s", e)
+
+            client.on_connect = _on_connect
+            client.on_message = _on_message
+
+            delay = max(1.0, float(initial_delay))
+            cap = max(delay, float(max_delay))
+            connected = False
+            while not self._watcher_stop.is_set():
+                try:
+                    client.connect(self.mqtt_host, self.mqtt_port, 60)
+                    connected = True
+                    break
+                except Exception as e:
+                    logger.warning(
+                        "Frigate birth watcher could not connect to %s:%s: %s. Retrying in %.0fs...",
+                        self.mqtt_host,
+                        self.mqtt_port,
+                        e,
+                        delay,
+                    )
+                    slept = 0.0
+                    while slept < delay and not self._watcher_stop.is_set():
+                        self._watcher_stop.wait(min(1.0, delay - slept))
+                        slept += 1.0
+                    delay = min(delay * 2.0, cap)
+
+            if not connected or self._watcher_stop.is_set():
+                return
+
+            try:
+                client.loop_start()
+                while not self._watcher_stop.is_set():
+                    self._watcher_stop.wait(1.0)
+            finally:
+                try:
+                    client.loop_stop()
+                except Exception:
+                    pass
+                try:
+                    client.disconnect()
+                except Exception:
+                    pass
+                self._watcher_client = None
+
+        self._watcher_thread = threading.Thread(
+            target=_watch,
+            name="FrigateAvailabilityWatcher",
+            daemon=True,
+        )
+        self._watcher_thread.start()
+        return True
+
+    def stop_availability_watcher(self) -> None:
+        self._watcher_stop.set()
+        client = self._watcher_client
+        if client is not None:
+            try:
+                client.disconnect()
+            except Exception:
+                pass
+            try:
+                client.loop_stop()
+            except Exception:
+                pass
+        thread = self._watcher_thread
+        if thread is not None and thread.is_alive():
+            thread.join(timeout=3.0)
+        self._watcher_thread = None
+        self._watcher_client = None

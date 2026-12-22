@@ -569,6 +569,8 @@ def main():
         tail_seconds=FRIGATE_TAIL_SECONDS,
         initial_idle_grace_s=20.0 if on_demand_mode else 0.0,
     )
+    if IDLE_STREAM_MODE != 'always_on':
+      frigate_ctrl.start_availability_watcher(fifo.request_idle_resync)
 
     end_time = datetime.now(UTC) - END_TIMEDELTA
     start_time = end_time - TIME_RANGE
@@ -626,6 +628,8 @@ def main():
         fifo.Stop()
     else:
         logger.debug("FIFO was not initialized or not alive during shutdown.")
+    if 'frigate_ctrl' in locals():
+        frigate_ctrl.stop_availability_watcher()
     
     if db:
         db.close()

@@ -136,6 +136,31 @@ class TestFrigateController(unittest.TestCase):
         self.assertEqual(fake_client.connect.call_count, 3)
         fake_client.publish.assert_called_once_with('frigate/comma_dashcam/enabled/set', 'OFF', qos=1, retain=False)
 
+    def test_availability_message_handling(self):
+        ctrl, _ = self._make_controller('frigate_auto_disable')
+        calls = []
+
+        def cb():
+            calls.append('online')
+
+        # 1. Initial retained online on subscribe is ignored
+        self.assertFalse(ctrl._handle_availability_message('frigate/available', 'online', True, cb))
+        self.assertEqual(calls, [])
+
+        # 2. Live online (retain=False) triggers callback
+        self.assertTrue(ctrl._handle_availability_message('frigate/available', 'online', False, cb))
+        self.assertEqual(calls, ['online'])
+
+        # 3. offline does not trigger callback; subsequent online (even retain=True) triggers
+        self.assertFalse(ctrl._handle_availability_message('frigate/available', 'offline', True, cb))
+        self.assertEqual(calls, ['online'])
+        self.assertTrue(ctrl._handle_availability_message('frigate/available', 'online', True, cb))
+        self.assertEqual(calls, ['online', 'online'])
+
+        # 4. Unrelated topic ignored
+        self.assertFalse(ctrl._handle_availability_message('other/available', 'online', False, cb))
+        self.assertEqual(calls, ['online', 'online'])
+
 
 class TestStatusCardRenderer(unittest.TestCase):
     def test_format_status_text_fields(self):
@@ -466,6 +491,92 @@ class TestOnDemandClipsFifo(unittest.TestCase):
                 self.assertEqual(len(eof_events), 1)
                 self.assertTrue(idle_events[0][1])
                 self.assertGreaterEqual(idle_events[0][2] - eof_events[0][2], 0.25)
+            finally:
+                fifo.Stop()
+
+    def test_request_idle_resync_closes_manual_reader_before_idle_callback(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            fifo_path = os.path.join(tmpdir, 'resync.fifo')
+            loading_path = os.path.join(tmpdir, 'loading.ts')
+            os.mkfifo(fifo_path)
+            with open(loading_path, 'wb') as f:
+                f.write(b'[PRE]')
+
+            timeline = []
+            reader_eof = threading.Event()
+            saw_card = threading.Event()
+
+            def on_idle():
+                timeline.append(('idle_cb', reader_eof.is_set(), time.monotonic()))
+
+            fifo = ClipsFifo(
+                fifo_path=fifo_path,
+                loading_clip_path=loading_path,
+                offline_clip_bytes_source=b'[CARD]',
+                delete_clips=False,
+                write_timestamps=False,
+                on_demand=True,
+                on_stream_start=lambda: None,
+                on_stream_idle=on_idle,
+                is_reader_ready_func=lambda: True,
+                offline_bytes_provider=lambda: b'[CARD]',
+                preroll_seconds=0,
+                tail_seconds=0,
+                chunk_duration_seconds=0.1,
+                idle_poll_interval=0.05,
+                fifo_open_timeout_s=5.0,
+                idle_disconnect_grace_s=0.5,
+                idle_pre_disable_delay_s=0.25,
+                initial_idle_grace_s=0.0,
+            )
+
+            try:
+                def manual_reader():
+                    rfd = os.open(fifo_path, os.O_RDONLY)
+                    try:
+                        while True:
+                            chunk = os.read(rfd, 4096)
+                            if not chunk:
+                                break
+                            if b'[CARD]' in chunk:
+                                saw_card.set()
+                        reader_eof.set()
+                        timeline.append(('eof', True, time.monotonic()))
+                    finally:
+                        os.close(rfd)
+
+                rt = threading.Thread(target=manual_reader, daemon=True)
+                rt.start()
+                self.assertTrue(saw_card.wait(timeout=3.0))
+
+                # Frigate birth arrives while parked with manual reader active
+                fifo.request_idle_resync()
+
+                self.assertTrue(reader_eof.wait(timeout=3.0))
+                rt.join(timeout=2.0)
+
+                deadline = time.monotonic() + 3.0
+                while not any(e[0] == 'idle_cb' for e in timeline) and time.monotonic() < deadline:
+                    time.sleep(0.05)
+
+                idle_events = [e for e in timeline if e[0] == 'idle_cb']
+                eof_events = [e for e in timeline if e[0] == 'eof']
+                self.assertEqual(len(idle_events), 1)
+                self.assertEqual(len(eof_events), 1)
+                self.assertTrue(idle_events[0][1])
+                self.assertGreaterEqual(idle_events[0][2] - eof_events[0][2], 0.2)
+
+                # Immediate reconnect suppressed during idle_disconnect_grace_s
+                rfd2 = os.open(fifo_path, os.O_RDONLY | os.O_NONBLOCK)
+                try:
+                    time.sleep(0.15)
+                    try:
+                        data = os.read(rfd2, 4096)
+                    except BlockingIOError:
+                        data = b''
+                    self.assertEqual(data, b'')
+                finally:
+                    os.close(rfd2)
             finally:
                 fifo.Stop()
 

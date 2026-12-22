@@ -81,6 +81,7 @@ class ClipsFifo:
     self.__cached_loading_bytes: bytes | None = None
 
     self.__run = True
+    self.__idle_resync_event = threading.Event()
     self.__setup_fifo = queue.Queue(maxsize=10)
     self.__fifo = queue.Queue(maxsize=10)
     self.__callback_fifo = queue.Queue()
@@ -93,6 +94,10 @@ class ClipsFifo:
 
     self.__watchdog = threading.Thread(target=self.__Watchdog, name="FifoWatchdog")
     self.__watchdog.start()
+
+  def request_idle_resync(self) -> None:
+    """Ask the queue thread to re-apply idle Frigate disable when parked."""
+    self.__idle_resync_event.set()
 
   def AddClip(self, segment, clip_file: str, callback=None):
     # Queue the file path immediately. Processing and reading happens in the background.
@@ -294,6 +299,7 @@ class ClipsFifo:
       # When queue is empty, handle tail flush, dormant on-demand idle, or legacy offline loop
       if self.__fifo.empty():
         if stream_active:
+          self.__idle_resync_event.clear()
           if not self.__setup_fifo.empty():
             idle_since = None
           elif idle_since is None:
@@ -350,6 +356,30 @@ class ClipsFifo:
           continue
 
         # Not stream_active
+        if self.__idle_resync_event.is_set():
+          self.__idle_resync_event.clear()
+          logger.info("Applying Frigate idle resync (closing FIFO before disabling camera).")
+          if self.__on_demand:
+            if fifo_fp is not None:
+              try:
+                fifo_fp.close()
+              except Exception:
+                pass
+              fifo_fp = None
+            suppress_manual_until = time.monotonic() + self.__idle_disconnect_grace_s
+            if self.__idle_pre_disable_delay_s > 0.0 and self.__run:
+              delay_deadline = time.monotonic() + self.__idle_pre_disable_delay_s
+              while self.__run and self.__fifo.empty() and time.monotonic() < delay_deadline:
+                time.sleep(min(0.25, max(0.01, delay_deadline - time.monotonic())))
+              if not self.__fifo.empty():
+                continue
+          if self.__on_stream_idle is not None:
+            try:
+              self.__on_stream_idle()
+            except Exception as e:
+              logger.error(f"Error in on_stream_idle callback (resync): {e}")
+          continue
+
         if self.__on_demand:
           if fifo_fp is None:
             if time.monotonic() < suppress_manual_until:
@@ -412,6 +442,7 @@ class ClipsFifo:
       # Real clip is waiting in self.__fifo
       idle_since = None
       suppress_manual_until = 0.0
+      self.__idle_resync_event.clear()
       try:
         segment, clip_file, clip_bytes, callback = self.__fifo.get(timeout=1)
       except queue.Empty:
