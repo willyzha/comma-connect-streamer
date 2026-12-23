@@ -33,8 +33,8 @@ WRITE_TIMESTAMPS = get_config('WRITE_TIMESTAMPS', True, type=bool)
 UPSCALE_VIDEO = get_config('UPSCALE_VIDEO', True, type=bool)
 VIDEO_DENOISE_MODE = str(get_config('VIDEO_DENOISE_MODE', 'auto')).strip().lower()
 UPSCALE_SHARPEN_STRENGTH = get_config('UPSCALE_SHARPEN_STRENGTH', '0.5')
-UPSCALE_WIDTH = 1052
-UPSCALE_HEIGHT = 660
+UPSCALE_WIDTH = get_config('UPSCALE_WIDTH', 1052, type=int)
+UPSCALE_HEIGHT = get_config('UPSCALE_HEIGHT', 660, type=int)
 DEWARP_FISHEYE = get_config('DEWARP_FISHEYE', False, type=bool)
 DEWARP_FOV = get_config('DEWARP_FOV', '100')
 DEWARP_FOV_MAP = {
@@ -223,7 +223,6 @@ def WriteTextVideo(input_video: str, output_video: str, timestamp: str, segment:
     sharpen = _get_validated_cas_strength()
     denoise_mode = _get_validated_denoise_mode()
     needs_upscale = (in_w is None or in_h is None or in_w < UPSCALE_WIDTH or in_h < UPSCALE_HEIGHT)
-    needs_scale = (in_w != UPSCALE_WIDTH or in_h != UPSCALE_HEIGHT)
     apply_denoise = (denoise_mode == 'on') or (denoise_mode == 'auto' and needs_upscale)
     if apply_denoise:
       filters.extend([
@@ -232,23 +231,31 @@ def WriteTextVideo(input_video: str, output_video: str, timestamp: str, segment:
       ])
     if DEWARP_FISHEYE:
       filters.append(_build_dewarp_filter(UPSCALE_WIDTH, UPSCALE_HEIGHT))
-    elif needs_scale:
+    elif needs_upscale:
       filters.append(f"scale={UPSCALE_WIDTH}:{UPSCALE_HEIGHT}:flags=lanczos")
     if float(sharpen) > 0.0:
       filters.append(f"cas={sharpen}")
-    effective_font_size = FONT_SIZE * 2
-    box_border = 8
+    out_w = max(in_w or 0, UPSCALE_WIDTH)
+    if out_w >= 1400:
+      effective_font_size = FONT_SIZE * 3
+      box_border = 10
+    else:
+      effective_font_size = FONT_SIZE * 2
+      box_border = 8
     in_res_str = f"{in_w}x{in_h}" if in_w and in_h else "unknown"
     logger.info(
       f"Processing clip {segment.unique_name()} "
       f"(input={in_res_str}, target={UPSCALE_WIDTH}x{UPSCALE_HEIGHT}, "
       f"denoise={apply_denoise} [{denoise_mode}], "
-      f"scale={needs_scale and not DEWARP_FISHEYE}, cas={sharpen})"
+      f"scale={needs_upscale and not DEWARP_FISHEYE}, cas={sharpen})"
     )
   else:
     if DEWARP_FISHEYE:
       filters.append(_build_dewarp_filter())
-    if in_w is not None and in_w >= 900:
+    if in_w is not None and in_w >= 1400:
+      effective_font_size = FONT_SIZE * 3
+      box_border = 10
+    elif in_w is not None and in_w >= 900:
       effective_font_size = FONT_SIZE * 2
       box_border = 8
     else:
@@ -546,8 +553,9 @@ def main():
       if removed_orphans:
         logger.info(f"Removed {removed_orphans} orphaned clip file(s) from {DOWNLOAD_PATH} on startup.")
     asset_cache_dir = '/dev/shm/dashcam' if os.path.isdir('/dev/shm') else tempfile.gettempdir()
-    active_loading_path = prepare_upscaled_asset(LOADING_PATH, os.path.join(asset_cache_dir, 'loading_2x.ts'))
-    offline_dst = 'offline_2x_2s.ts' if UPSCALE_VIDEO else 'offline_2s.ts'
+    loading_dst = f'loading_{UPSCALE_WIDTH}x{UPSCALE_HEIGHT}.ts' if UPSCALE_VIDEO else 'loading.ts'
+    active_loading_path = prepare_upscaled_asset(LOADING_PATH, os.path.join(asset_cache_dir, loading_dst))
+    offline_dst = f'offline_{UPSCALE_WIDTH}x{UPSCALE_HEIGHT}_2s.ts' if UPSCALE_VIDEO else 'offline_2s.ts'
     active_offline_path = prepare_upscaled_asset(OFFLINE_PATH, os.path.join(asset_cache_dir, offline_dst), max_duration=2)
 
     card_w, card_h = (UPSCALE_WIDTH, UPSCALE_HEIGHT) if UPSCALE_VIDEO else (526, 330)

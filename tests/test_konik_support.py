@@ -708,9 +708,11 @@ class TestCommaApiAndDownloadKonik(unittest.TestCase):
         self.assertIn('cas=0.5', joined)
         self.assertIn('fontsize=24', joined)
 
-        # auto + 1280x800: skip denoise, scale down to 1052x660
+        # auto + 1280x800 (larger than 1052x660 target): skip denoise and never downscale
         with (
             patch.object(comma_download, 'UPSCALE_VIDEO', True),
+            patch.object(comma_download, 'UPSCALE_WIDTH', 1052),
+            patch.object(comma_download, 'UPSCALE_HEIGHT', 660),
             patch.object(comma_download, 'VIDEO_DENOISE_MODE', 'auto'),
             patch.object(comma_download, 'UPSCALE_SHARPEN_STRENGTH', '0.5'),
             patch.object(comma_download, 'DEWARP_FISHEYE', False),
@@ -721,7 +723,67 @@ class TestCommaApiAndDownloadKonik(unittest.TestCase):
         joined = ' '.join(mock_call.call_args[0][0])
         self.assertNotIn('deblock=', joined)
         self.assertNotIn('hqdn3d=', joined)
-        self.assertIn('scale=1052:660:flags=lanczos', joined)
+        self.assertNotIn('scale=1052:660', joined)
+
+        # auto + 1536x960 input with 1052x660 target: never downscale, skip denoise, scale font to 36
+        with (
+            patch.object(comma_download, 'UPSCALE_VIDEO', True),
+            patch.object(comma_download, 'UPSCALE_WIDTH', 1052),
+            patch.object(comma_download, 'UPSCALE_HEIGHT', 660),
+            patch.object(comma_download, 'VIDEO_DENOISE_MODE', 'auto'),
+            patch.object(comma_download, 'UPSCALE_SHARPEN_STRENGTH', '0.5'),
+            patch.object(comma_download, 'DEWARP_FISHEYE', False),
+            patch.object(comma_download, 'WRITE_TIMESTAMPS', True),
+            patch.object(comma_download, 'FONT_SIZE', 12),
+            patch('comma_download.probe_video_resolution', return_value=(1536, 960)),
+            patch('comma_download.subprocess.call', return_value=0) as mock_call,
+        ):
+            comma_download.WriteTextVideo('/tmp/in.ts', '/tmp/out.ts', '2026-12-22 02\\:40 AM', seg)
+        joined = ' '.join(mock_call.call_args[0][0])
+        self.assertNotIn('deblock=', joined)
+        self.assertNotIn('hqdn3d=', joined)
+        self.assertNotIn('scale=', joined)
+        self.assertIn('fontsize=36', joined)
+
+        # auto + 1536x960 input with 1536x960 target: native pass-through, skip denoise, fontsize=36
+        with (
+            patch.object(comma_download, 'UPSCALE_VIDEO', True),
+            patch.object(comma_download, 'UPSCALE_WIDTH', 1536),
+            patch.object(comma_download, 'UPSCALE_HEIGHT', 960),
+            patch.object(comma_download, 'VIDEO_DENOISE_MODE', 'auto'),
+            patch.object(comma_download, 'UPSCALE_SHARPEN_STRENGTH', '0.5'),
+            patch.object(comma_download, 'DEWARP_FISHEYE', False),
+            patch.object(comma_download, 'WRITE_TIMESTAMPS', True),
+            patch.object(comma_download, 'FONT_SIZE', 12),
+            patch('comma_download.probe_video_resolution', return_value=(1536, 960)),
+            patch('comma_download.subprocess.call', return_value=0) as mock_call,
+        ):
+            comma_download.WriteTextVideo('/tmp/in.ts', '/tmp/out.ts', '2026-12-22 02\\:40 AM', seg)
+        joined = ' '.join(mock_call.call_args[0][0])
+        self.assertNotIn('deblock=', joined)
+        self.assertNotIn('hqdn3d=', joined)
+        self.assertNotIn('scale=', joined)
+        self.assertIn('fontsize=36', joined)
+
+        # auto + 526x330 input with 1536x960 target: upscale to 1536x960 with denoise enabled
+        with (
+            patch.object(comma_download, 'UPSCALE_VIDEO', True),
+            patch.object(comma_download, 'UPSCALE_WIDTH', 1536),
+            patch.object(comma_download, 'UPSCALE_HEIGHT', 960),
+            patch.object(comma_download, 'VIDEO_DENOISE_MODE', 'auto'),
+            patch.object(comma_download, 'UPSCALE_SHARPEN_STRENGTH', '0.5'),
+            patch.object(comma_download, 'DEWARP_FISHEYE', False),
+            patch.object(comma_download, 'WRITE_TIMESTAMPS', True),
+            patch.object(comma_download, 'FONT_SIZE', 12),
+            patch('comma_download.probe_video_resolution', return_value=(526, 330)),
+            patch('comma_download.subprocess.call', return_value=0) as mock_call,
+        ):
+            comma_download.WriteTextVideo('/tmp/in.ts', '/tmp/out.ts', '2026-12-22 02\\:40 AM', seg)
+        joined = ' '.join(mock_call.call_args[0][0])
+        self.assertIn('deblock=filter=weak:block=4', joined)
+        self.assertIn('hqdn3d=1.5:1.5:4:4', joined)
+        self.assertIn('scale=1536:960:flags=lanczos', joined)
+        self.assertIn('fontsize=36', joined)
 
         # off + 526x330: skip denoise, keep upscale
         with (
