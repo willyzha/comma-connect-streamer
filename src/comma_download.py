@@ -280,14 +280,14 @@ def WriteTextVideo(input_video: str, output_video: str, timestamp: str, segment:
     cmd.extend(["-vf", ",".join(filters)])
   cmd.extend([
     "-c:v", "libx264",
-    "-preset", "veryfast",
-    "-crf", "18",
+    "-preset", "fast",
+    "-crf", "14",
     "-bf", "0",
     "-pix_fmt", "yuv420p",
     "-profile:v", "high",
     "-r", "20",
     "-g", "20",
-    "-x264-params", "repeat-headers=1:scenecut=0",
+    "-x264-params", "repeat-headers=1:scenecut=0:deblock=-1,-1:aq-mode=2",
     "-an",
     "-f", "mpegts",
     output_video,

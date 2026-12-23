@@ -512,6 +512,9 @@ class TestCommaApiAndDownloadKonik(unittest.TestCase):
         self.assertIn('cas=0.5', joined)
         self.assertIn('fontsize=24', joined)
         self.assertIn('-c:v libx264', joined)
+        self.assertIn('-preset fast', joined)
+        self.assertIn('-crf 14', joined)
+        self.assertIn('repeat-headers=1:scenecut=0:deblock=-1,-1:aq-mode=2', joined)
         self.assertIn('-bf 0', joined)
         self.assertIn('-pix_fmt yuv420p', joined)
         self.assertIn('-f mpegts', joined)
@@ -683,7 +686,7 @@ class TestCommaApiAndDownloadKonik(unittest.TestCase):
         ):
             comma_download.WriteTextVideo('/tmp/in.ts', '/tmp/out.ts', '2026-12-22 02\\:40 AM', seg)
         joined = ' '.join(mock_call.call_args[0][0])
-        self.assertNotIn('deblock=', joined)
+        self.assertNotIn('deblock=filter=', joined)
         self.assertNotIn('hqdn3d=', joined)
         self.assertNotIn('scale=1052:660', joined)
         self.assertIn('cas=0.5', joined)
@@ -721,7 +724,7 @@ class TestCommaApiAndDownloadKonik(unittest.TestCase):
         ):
             comma_download.WriteTextVideo('/tmp/in.ts', '/tmp/out.ts', '2026-12-22 02\\:40 AM', seg)
         joined = ' '.join(mock_call.call_args[0][0])
-        self.assertNotIn('deblock=', joined)
+        self.assertNotIn('deblock=filter=', joined)
         self.assertNotIn('hqdn3d=', joined)
         self.assertNotIn('scale=1052:660', joined)
 
@@ -740,7 +743,7 @@ class TestCommaApiAndDownloadKonik(unittest.TestCase):
         ):
             comma_download.WriteTextVideo('/tmp/in.ts', '/tmp/out.ts', '2026-12-22 02\\:40 AM', seg)
         joined = ' '.join(mock_call.call_args[0][0])
-        self.assertNotIn('deblock=', joined)
+        self.assertNotIn('deblock=filter=', joined)
         self.assertNotIn('hqdn3d=', joined)
         self.assertNotIn('scale=', joined)
         self.assertIn('fontsize=36', joined)
@@ -760,7 +763,7 @@ class TestCommaApiAndDownloadKonik(unittest.TestCase):
         ):
             comma_download.WriteTextVideo('/tmp/in.ts', '/tmp/out.ts', '2026-12-22 02\\:40 AM', seg)
         joined = ' '.join(mock_call.call_args[0][0])
-        self.assertNotIn('deblock=', joined)
+        self.assertNotIn('deblock=filter=', joined)
         self.assertNotIn('hqdn3d=', joined)
         self.assertNotIn('scale=', joined)
         self.assertIn('fontsize=36', joined)
@@ -796,7 +799,7 @@ class TestCommaApiAndDownloadKonik(unittest.TestCase):
         ):
             comma_download.WriteTextVideo('/tmp/in.ts', '/tmp/out.ts', '2026-12-22 02\\:40 AM', seg)
         joined = ' '.join(mock_call.call_args[0][0])
-        self.assertNotIn('deblock=', joined)
+        self.assertNotIn('deblock=filter=', joined)
         self.assertNotIn('hqdn3d=', joined)
         self.assertIn('scale=1052:660:flags=lanczos', joined)
 
